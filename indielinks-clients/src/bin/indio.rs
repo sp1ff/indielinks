@@ -576,6 +576,9 @@ async fn main() -> Result<()> {
 
     // Pull these values out of the top-level matches before dispatching. The `add-user`
     // sub-command needs the full HTTP API configuration; `purge-raft-logs` does not.
+
+    // This is a bug-- `value_source()` is not, in fact, known to be good. If `dirs::config_dir()`
+    // returned `None` in `parse_command_line()`, it will be `None`.
     let configuration_path_source = known_good!(matches.value_source(CONFIGURATION));
     let configuration_path = known_good!(matches.remove_one::<PathBuf>(CONFIGURATION));
     let ops_api = matches.remove_one(OPS_API);

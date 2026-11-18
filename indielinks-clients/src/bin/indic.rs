@@ -50,6 +50,7 @@ use indielinks_shared::{entities::Tagname, known_good, origin::Origin};
 use indielinks_clients::{
     add_link::add_link,
     client::{make_indielinks_client, Configuration as ClientConfiguration},
+    import_indielinks::import_posts_all,
     import_onetab::import_onetab,
     import_pinboard::import_pinboard,
 };
@@ -136,6 +137,11 @@ enum Error {
     Pinboard {
         #[snafu(source(from(indielinks_clients::import_pinboard::Error, Box::new)))]
         source: Box<indielinks_clients::import_pinboard::Error>,
+        backtrace: Backtrace,
+    },
+    #[snafu(display("failed to import a post bundle from `/posts/all`"))]
+    PostsAll {
+        source: indielinks_clients::import_indielinks::Error,
         backtrace: Backtrace,
     },
     #[snafu(display("Premature EOF while deserializing array elements"))]
@@ -334,6 +340,11 @@ impl From<&Configuration> for ClientConfiguration {
 
 fn parse_command_line() -> ArgMatches {
     Command::new("indic")
+
+        ////////////////////////////////////////////////////////////////////////////////////////////
+        // front matter
+        ////////////////////////////////////////////////////////////////////////////////////////////
+
         .version(crate_version!())
         .author(crate_authors!())
         .about(color_print::cstr!("The <s>INDI</>elinks <s>C</>lient"))
@@ -344,6 +355,10 @@ indic (think "indie-c") is a general-purpose utility for indielinks users.
 Currently, it provides a few sub-commands around adding links in various ways,
 but it will be built-out as circumstances warrant."#
         ))
+
+        ////////////////////////////////////////////////////////////////////////////////////////////
+        // global arguments
+        ////////////////////////////////////////////////////////////////////////////////////////////
 
         // In the past, I've pulled run-time configuration from command line options, environment
         // variables, and a configuration file (in that order of precedence). I'm not sure that's
@@ -363,8 +378,9 @@ but it will be built-out as circumstances warrant."#
                         .env("INDIC_CONFIGURATION")
                         .help("The path to your indic configuration file"),
                     // I need something of type T, where T: IntoResettable<clap::builder::OsStr>
-                    |arg, dir| arg.default_value(
-                        dir.join(".indic.toml").as_mut_os_string().clone())
+                    |arg, dir|
+                        arg.default_value(
+                            dir.join(".indic.toml").as_mut_os_string().clone())
                 )
         )
         .arg(
@@ -381,15 +397,6 @@ This option may also be specified in the configuration file."#,
                 )
         )
         .arg(
-            Arg::new("token")
-                .short('t')
-                .long("token")
-                .num_args(1)
-                .value_parser(value_parser!(SecretString))
-                .env("INDIC_TOKEN")
-                .help("The indielinks API token to be used for authentication")
-        )
-        .arg(
             Arg::new("verbose")
                 .short('v')
                 .long("verbose")
@@ -397,6 +404,11 @@ This option may also be specified in the configuration file."#,
                 .action(ArgAction::SetTrue)
                 .help("produce more prolix output"),
         )
+
+        ////////////////////////////////////////////////////////////////////////////////////////////
+        // sub-commands
+        ////////////////////////////////////////////////////////////////////////////////////////////
+
         .subcommand(
             Command::new("import-pinboard")
                 .about("Import links from Pinboard")
@@ -441,6 +453,42 @@ the page https://pinboard.in/settings/backup.
                         .value_parser(value_parser!(PathBuf))
                         .index(1) /* Better to be explicit, I think */
                         .help("Pinboard JSON-formatted file containing links to be imported to indielinks"),
+                ),
+        )
+        .subcommand(
+            Command::new("import-posts-all")
+                .about("Import links from a /posts/all bundle")
+                .long_about(color_print::cstr!(
+                    r#"<s><u>Import a post bundle retrieved from /posts/all</></>
+
+If you previously exported a bundle of posts from an indielinks instance via the `/posts/all`
+endpoint, in JSON format, use this method to load them into another instance.
+"#
+                ))
+                .arg(
+                    Arg::new("skip")
+                        .short('s')
+                        .long("skip")
+                        .required(false)
+                        .num_args(1)
+                        .value_parser(value_parser!(usize))
+                        .help("Number of bookmarks in the input file to skip"),
+                )
+                .arg(
+                    Arg::new("take")
+                        .short('t')
+                        .long("take")
+                        .required(false)
+                        .num_args(1)
+                        .value_parser(value_parser!(usize))
+                        .help("Number of bookmarks in the input file to send (after --skip'ping)"),
+                )
+                .arg(
+                    Arg::new("FILE")
+                        .required(true)
+                        .value_parser(value_parser!(PathBuf))
+                        .index(1) /* Better to be explicit, I think */
+                        .help("OneTab formatted export file containing links to be imported to indielinks")
                 ),
         )
         .subcommand(
@@ -655,10 +703,13 @@ async fn main() -> Result<()> {
 
     debug!("Logging configured.");
 
+    // This is a bug-- `value_source()` is not, in fact, known to be good. If `dirs::config_dir()`
+    // returned `None` in `parse_command_line()`, it will be `None`.
+    let source = known_good!(matches.value_source("configuration"));
     let configuration = parse_configuration(
         known_good!(matches.remove_one::<PathBuf>("configuration")),
-        known_good!(matches.value_source("configuration")),
-        matches.remove_one("public_api"),
+        source,
+        matches.remove_one("public-api"),
     )?;
 
     let client_configuration = ClientConfiguration::from(&configuration);
@@ -670,6 +721,16 @@ async fn main() -> Result<()> {
     .context(ClientSnafu)?;
 
     match matches.remove_subcommand() {
+        Some((name, matches)) if name == "import-posts-all" => import_posts_all(
+            client,
+            configuration.public_api(),
+            configuration.token(),
+            known_good!(matches.get_one::<PathBuf>("FILE")),
+            matches.get_one::<usize>("skip").copied(),
+            matches.get_one::<usize>("take").copied(),
+        )
+        .await
+        .context(PostsAllSnafu),
         Some((name, matches)) if name == "import-pinboard" => import_pinboard(
             client,
             configuration.public_api(),

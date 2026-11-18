@@ -19,6 +19,8 @@ pub mod add_link;
 pub mod add_user;
 pub mod client;
 pub mod import;
+#[path = "import-indielinks.rs"]
+pub mod import_indielinks;
 #[path = "import-onetab.rs"]
 pub mod import_onetab;
 #[path = "import-pinboard.rs"]

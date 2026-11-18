@@ -60,7 +60,7 @@ type Result<T> = std::result::Result<T, Error>;
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 /// Add a [post](ExportedPost) to indielinks
-async fn import_post<C>(
+pub async fn import_post<C>(
     mut client: C,
     api: &Origin,
     token: &SecretString,
