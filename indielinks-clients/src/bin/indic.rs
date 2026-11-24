@@ -41,7 +41,7 @@ use nonzero::nonzero;
 use secrecy::SecretString;
 use serde::Deserialize;
 use snafu::{Backtrace, IntoError, OptionExt, ResultExt, Snafu};
-use tracing::{debug, Level};
+use tracing::{debug, info, Level};
 use tracing_subscriber::{util::SubscriberInitExt, EnvFilter, FmtSubscriber};
 use url::Url;
 
@@ -696,6 +696,7 @@ fn parse_configuration(
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #[tokio::main]
+#[snafu::report]
 async fn main() -> Result<()> {
     let mut matches = parse_command_line();
 
@@ -730,7 +731,11 @@ async fn main() -> Result<()> {
             matches.get_one::<usize>("take").copied(),
         )
         .await
-        .context(PostsAllSnafu),
+        .context(PostsAllSnafu)
+        .map(|count| {
+            info!("Imported {count} posts.");
+            ()
+        }),
         Some((name, matches)) if name == "import-pinboard" => import_pinboard(
             client,
             configuration.public_api(),

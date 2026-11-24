@@ -13,6 +13,8 @@
 // You should have received a copy of the GNU General Public License along with indielinks.  If not,
 // see <http://www.gnu.org/licenses/>.
 
+//! # indielinks imports
+
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -30,10 +32,10 @@ use tower::Service;
 use indielinks_shared::{
     api::{PostAddReq, PostsAllRsp},
     entities::Post,
-    nonempty_string::NonEmptyString,
+    nonempty_string::{Empty, NonEmptyString},
     origin::Origin,
 };
-use tracing::debug;
+use url::Url;
 
 use crate::{import::import_post, service::RequestBody};
 
@@ -49,6 +51,12 @@ pub enum Error {
         source: serde_json::Error,
         backtrace: Backtrace,
     },
+    #[snafu(display("encountered a post with an empty title: {url}"))]
+    EmptyTitle {
+        url: Url,
+        source: Empty,
+        backtrace: Backtrace,
+    },
     #[snafu(display("failed to open {input_file:?}"))]
     File {
         input_file: PathBuf,
@@ -62,23 +70,29 @@ pub enum Error {
 pub type Result<T> = StdResult<T, Error>;
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+//                                           utilities                                            //
+////////////////////////////////////////////////////////////////////////////////////////////////////
 
-fn from_post(value: Post) -> PostAddReq {
-    let tags = value.tags().map(|tagname| tagname.to_string()).join(",");
-    let notes = match value.notes().map(|x| x.parse::<NonEmptyString>()) {
-        Some(Ok(text)) => Some(text),
-        _ => None,
-    };
-    PostAddReq {
+fn try_from_post(value: Post) -> Result<PostAddReq> {
+    Ok(PostAddReq {
         url: value.url().clone().into(),
-        title: value.title().parse().unwrap(),
-        notes,
-        tags: if tags.is_empty() { None } else { Some(tags) },
+        title: value.title().parse().context(EmptyTitleSnafu {
+            url: value.url().clone(),
+        })?,
+        notes: match value.notes().map(|x| x.parse::<NonEmptyString>()) {
+            Some(Ok(text)) => Some(text),
+            _ => None,
+        },
+        tags: value
+            .tags()
+            .map(|tagname| tagname.to_string())
+            .join(",")
+            .pipe(|tags| if tags.is_empty() { None } else { Some(tags) }),
         dt: Some(value.posted()),
         replace: Some(true),
         shared: Some(value.public()),
         to_read: Some(value.unread()),
-    }
+    })
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -101,7 +115,7 @@ pub async fn import_posts_all<C, P>(
     input_file: P,
     skip: Option<usize>,
     take: Option<usize>,
-) -> Result<()>
+) -> Result<usize>
 where
     // It would be nice to have an alias for this, but the trait_alias feature is only on nightly
     C: Service<
@@ -124,11 +138,12 @@ where
             .skip(skip.unwrap_or(0))
             .take(take.unwrap_or(usize::MAX))
             // And convert each `Post` to a `PostAddReq`
-            .map(from_post),
+            .map(try_from_post)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter(),
     )
     .then(|post_add_request| {
         let client = client.clone();
-        debug!("Sending {}...", post_add_request.url.as_str());
         async move {
             import_post(client, api_net_location, api_key, post_add_request)
                 .await
@@ -141,5 +156,5 @@ where
     .await
     .into_iter()
     .collect::<Result<Vec<_>>>()
-    .map(|_| ())
+    .map(|successes| successes.len())
 }
