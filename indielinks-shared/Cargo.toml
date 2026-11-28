@@ -39,6 +39,7 @@ snafu = { workspace = true, features = ["backtrace"] }
 tap = { workspace = true }
 tower = { workspace = true, features = ["retry", "timeout"] }
 tower-http = { workspace = true, features = ["cors"] }
+tracing = { workspace = true }
 typenum = { workspace = true }
 unicode-segmentation = "1.12.0"
 url = { workspace = true, features = ["serde"] }

@@ -745,7 +745,10 @@ async fn verify_signature_core(
         match workaround_602(&parsed_http_signature, &public_key, &parts, false) {
             Ok(_) => (),
             Err(err) if parts.uri.query().is_some() => {
-                log_error!(err, "SECOND signature validation failed");
+                log_error!(
+                    err,
+                    "SECOND signature validation failed; attempting fallback"
+                );
                 workaround_602(&parsed_http_signature, &public_key, &parts, true)
                     .context(BadSignatureSnafu)
                     .inspect_err(|err| log_error!(err, "THIRD siganture validation failed"))?;

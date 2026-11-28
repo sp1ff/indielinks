@@ -594,7 +594,7 @@ pub mod picky_602 {
         key::PrivateKey,
         signature::SignatureAlgorithm,
     };
-    use tracing::debug;
+    use tracing::trace;
 
     use super::StdResult;
 
@@ -791,7 +791,7 @@ pub mod picky_602 {
 
         let signing_string = acc.join("\n");
 
-        debug!("signing_string: {signing_string}");
+        trace!("signing_string: {signing_string}");
 
         parsed_http_signature
             .verifier()

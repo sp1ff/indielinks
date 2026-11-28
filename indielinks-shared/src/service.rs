@@ -72,6 +72,7 @@ use snafu::{Backtrace, IntoError, Snafu};
 #[cfg(feature = "backend")]
 use snafu::{OptionExt, ResultExt};
 use tower::{Service, retry::backoff::Backoff, timeout::error::Elapsed};
+use tracing::debug;
 
 use std::{
     error::Error as StdError,
@@ -423,7 +424,9 @@ impl<Request: Clone, Response: std::fmt::Debug + RetryableResponse>
     ) -> Option<Self::Future> {
         match result {
             Ok(res) if res.is_retryable() => self.next(),
-            Err(err) if err.0.downcast_ref::<Elapsed>().is_some() => self.next(),
+            Err(err) if err.0.downcast_ref::<Elapsed>().is_some() => self
+                .next()
+                .inspect(|_| debug!("the request timed-out; will retry after backoff")),
             _ => None,
         }
     }

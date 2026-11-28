@@ -3837,6 +3837,7 @@ dependencies = [
  "tokio",
  "tower",
  "tower-http",
+ "tracing",
  "typenum",
  "unicode-segmentation",
  "url",
