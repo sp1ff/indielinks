@@ -4,6 +4,7 @@ indielinks NEWS -- history of user-visible changes       -*- outline -*-
 
 ** User-visible changes
 
+*** fixed flakey test (cache-tests)
 *** indielinks client requests that timeout will now be retried
 * 0.0.12
 
