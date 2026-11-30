@@ -59,7 +59,7 @@ type Result<T> = std::result::Result<T, Error>;
 //                                   logic for importing posts                                    //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-/// Add a [post](ExportedPost) to indielinks
+/// Add a post to indielinks
 pub async fn import_post<C>(
     mut client: C,
     api: &Origin,

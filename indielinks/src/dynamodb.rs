@@ -50,7 +50,7 @@ use pin_project::pin_project;
 use rmp_serde::{from_slice, to_vec};
 use snafu::{Backtrace, IntoError, OptionExt, ResultExt, Snafu};
 use tap::Pipe;
-use tracing::{debug, error};
+use tracing::debug;
 use url::Url;
 use uuid::Uuid;
 
@@ -868,32 +868,30 @@ pub async fn get_current_schema_version(client: &aws_sdk_dynamodb::Client) -> Re
         .table_name("schema_migrations")
         .projection_expression("version")
         .select(Select::SpecificAttributes)
-        .send()
+        .into_paginator()
+        .send() // :: PaginationStream<StdResult<ScanOutput, SdkError<ScanError, Response>>>
+        .try_collect() // :: StdResult<Vec<ScanOutput>, SdkError<ScanError, Response>>
         .await
     {
-        Ok(scan_output) => {
-            let mut versions = scan_output
-                .items
-                .context(MissingVersionsSnafu)?
+        Ok(scan_outputs) => {
+            let mut versions = scan_outputs
                 .into_iter()
+                .filter_map(|scan_output| scan_output.items)
+                .flatten()
                 .map(convert)
                 .collect::<Result<Vec<_>>>()?;
             versions.sort();
             Ok(versions.pop())
         }
-        Err(err) => {
-            // SdkError<ScanError, HttpResponse>
-            //              E           R
+        Err(err)
             if matches!(
                 err.as_service_error(),
                 Some(&ScanError::ResourceNotFoundException(_))
-            ) {
-                Ok(None) // `schema_migrations` table not found! => return None
-            } else {
-                error!("get_current_schema_version: {err:?}");
-                Err(ScanSnafu.into_error(err))
-            }
+            ) =>
+        {
+            Ok(None) // `schema_migrations` table not found! => return None
         }
+        Err(err) => Err(ScanSnafu.into_error(err)),
     }
 }
 
@@ -1240,11 +1238,13 @@ impl storage::Backend for Client {
                     .map(|_| ());
             }
         }
+        .into_paginator()
         .send()
+        .try_collect()
         .await?
-        .items()
-        .to_vec()
         .into_iter()
+        .filter_map(|scan_output| scan_output.items)
+        .flatten()
         .map(task_id_for_item)
         .collect::<Result<Vec<Uuid>>>()
         .map_err(StorError::new)?
@@ -2176,6 +2176,8 @@ impl storage::Backend for Client {
     ) -> StdResult<InstanceStateV0, StorError> {
         match self
             .client
+            // Yes, it's a scan, but since there should be only one, there's no need to paginate
+            // (if there are multiple pages, we're really screwed)
             .scan()
             .table_name("schema_migrations")
             .projection_expression("instance_state")
@@ -2231,11 +2233,15 @@ impl TasksBackend for Client {
                 AttributeValue::S(Utc::now().format("%Y-%m-%dT%H:%M:%S%.fZ").to_string()),
             )
             .expression_attribute_values(":f", AttributeValue::Bool(false))
+            .into_paginator()
             .send()
+            .try_collect()
             .await?
-            .items()
-            .to_vec()
-            .pipe(from_items::<FlatTask>)?;
+            .into_iter()
+            .filter_map(|scan_output| scan_output.items)
+            .flatten()
+            .map(from_item)
+            .collect::<StdResult<Vec<FlatTask>, _>>()?;
         // Next, sort 'em by creation time...
         tasks.sort_by_key(|lhs| lhs.created);
 
@@ -2362,12 +2368,14 @@ impl CacheBackend for Client {
             let mut drop_reqs = client
                 .scan()
                 .table_name("raft_log")
+                .into_paginator()
                 .send()
+                .try_collect()
                 .await
                 .context(ScanSnafu)?
-                .items()
-                .to_vec()
                 .into_iter()
+                .filter_map(|scan_output| scan_output.items)
+                .flatten()
                 .map(from_item)
                 .collect::<StdResult<Vec<RaftLog>, _>>()
                 .context(RaftLogDeSnafu)?
@@ -2400,12 +2408,14 @@ impl CacheBackend for Client {
             let mut drop_reqs = client
                 .scan()
                 .table_name("raft_metadata")
+                .into_paginator()
                 .send()
+                .try_collect()
                 .await
-                .unwrap()
-                .items()
-                .to_vec()
+                .context(ScanSnafu)?
                 .into_iter()
+                .filter_map(|scan_output| scan_output.items)
+                .flatten()
                 .map(from_item)
                 .collect::<StdResult<Vec<RaftMetadata>, _>>()
                 .unwrap()

@@ -141,7 +141,8 @@ enum Error {
     },
     #[snafu(display("failed to import a post bundle from `/posts/all`"))]
     PostsAll {
-        source: indielinks_clients::import_indielinks::Error,
+        #[snafu(source(from(indielinks_clients::import_indielinks::Error, Box::new)))]
+        source: Box<indielinks_clients::import_indielinks::Error>,
         backtrace: Backtrace,
     },
     #[snafu(display("Premature EOF while deserializing array elements"))]
@@ -734,7 +735,6 @@ async fn main() -> Result<()> {
         .context(PostsAllSnafu)
         .map(|count| {
             info!("Imported {count} posts.");
-            ()
         }),
         Some((name, matches)) if name == "import-pinboard" => import_pinboard(
             client,

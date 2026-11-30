@@ -34,6 +34,7 @@ use indielinks_shared::{
     entities::Post,
     nonempty_string::{Empty, NonEmptyString},
     origin::Origin,
+    service::BoxedError,
 };
 use url::Url;
 
@@ -53,7 +54,7 @@ pub enum Error {
     },
     #[snafu(display("encountered a post with an empty title: {url}"))]
     EmptyTitle {
-        url: Url,
+        url: Box<Url>,
         source: Empty,
         backtrace: Backtrace,
     },
@@ -77,7 +78,7 @@ fn try_from_post(value: Post) -> Result<PostAddReq> {
     Ok(PostAddReq {
         url: value.url().clone().into(),
         title: value.title().parse().context(EmptyTitleSnafu {
-            url: value.url().clone(),
+            url: Box::new(value.url().clone().into()),
         })?,
         notes: match value.notes().map(|x| x.parse::<NonEmptyString>()) {
             Some(Ok(text)) => Some(text),
@@ -121,7 +122,7 @@ where
     C: Service<
             http::Request<RequestBody>,
             Response = http::Response<bytes::Bytes>,
-            Error = indielinks_shared::service::Error,
+            Error = BoxedError,
         > + Clone,
     P: AsRef<Path>,
 {
@@ -139,8 +140,7 @@ where
             .take(take.unwrap_or(usize::MAX))
             // And convert each `Post` to a `PostAddReq`
             .map(try_from_post)
-            .collect::<Result<Vec<_>>>()?
-            .into_iter(),
+            .collect::<Result<Vec<_>>>()?,
     )
     .then(|post_add_request| {
         let client = client.clone();
