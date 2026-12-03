@@ -6,6 +6,14 @@ indielinks NEWS -- history of user-visible changes       -*- outline -*-
 
 *** fixed flakey test (cache-tests)
 *** indielinks client requests that timeout will now be retried
+** Operational changes
+
+*** Upgrade OpenRaft to 0.10
+
+Upgrading from an OpenRaft 0.9 release requires a cold restart. Stop every
+indielinks node and back up the Raft tables before installing the new release;
+do not run 0.9 and 0.10 nodes together. Preserve the existing Raft data and
+restart all nodes, then verify that each healthcheck returns =READY=.
 * 0.0.12
 
 ** User-visible changes
@@ -127,4 +135,3 @@ This produced a massive blow-up in the # of metrics being tracekd.
 * 0.0.1
 
 Initial indielinks release.
-

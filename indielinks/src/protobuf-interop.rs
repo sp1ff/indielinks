@@ -27,13 +27,24 @@ use std::{
 };
 
 use indielinks_cache::{
-    network::{AppendEntriesRequest, AppendEntriesResponse},
+    network::{
+        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
+        InstallSnapshotResponse, VoteRequest, VoteResponse,
+    },
     types::{CacheId, ClusterNode, NodeId, Request, SlotIndex, TypeConfig},
 };
 use nonempty_collections::NEVec;
-use openraft::{Entry, LogId, Vote};
+use openraft_legacy::network_v1::SnapshotMeta as LegacySnapshotMeta;
 use serde::Serialize;
 use snafu::*;
+
+type OpenRaftLeaderId = openraft::impls::leader_id_adv::LeaderId<u64, NodeId>;
+type OpenRaftLogId = openraft::LogId<OpenRaftLeaderId>;
+type OpenRaftMembership = openraft::Membership<NodeId, ClusterNode>;
+type OpenRaftStoredMembership = openraft::StoredMembership<OpenRaftLeaderId, OpenRaftMembership>;
+type OpenRaftPayload = openraft::EntryPayload<Request, OpenRaftMembership>;
+type OpenRaftEntry = openraft::Entry<OpenRaftLeaderId, OpenRaftPayload>;
+type OpenRaftVote = openraft::Vote<OpenRaftLeaderId>;
 
 // Regrettable, but nightly clippy is now complaining about the size of `tonic::Status`, which I
 // can't do much about. I suppose I could apply this each generated method, but that would be
@@ -56,6 +67,11 @@ pub enum Error {
     LogId { backtrace: Backtrace },
     #[snafu(display("Missing Membership"))]
     Membership { backtrace: Backtrace },
+    #[snafu(display("Membership references a missing node"))]
+    InvalidMembership {
+        source: openraft::errors::NodeNotFound<NodeId>,
+        backtrace: Backtrace,
+    },
     #[snafu(display("Missing Metadata"))]
     Meta { backtrace: Backtrace },
     #[snafu(display("Missing Nodes"))]
@@ -84,11 +100,11 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-//                       openraft::LeaderId<NodeId> <=> protobuf::LeaderId                        //
+//                       OpenRaftLeaderId <=> protobuf::LeaderId                        //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<openraft::LeaderId<NodeId>> for protobuf::LeaderId {
-    fn from(value: openraft::LeaderId<NodeId>) -> protobuf::LeaderId {
+impl From<OpenRaftLeaderId> for protobuf::LeaderId {
+    fn from(value: OpenRaftLeaderId) -> protobuf::LeaderId {
         protobuf::LeaderId {
             term: value.term,
             node_id: value.node_id,
@@ -96,9 +112,9 @@ impl From<openraft::LeaderId<NodeId>> for protobuf::LeaderId {
     }
 }
 
-impl From<protobuf::LeaderId> for openraft::LeaderId<NodeId> {
+impl From<protobuf::LeaderId> for OpenRaftLeaderId {
     fn from(value: protobuf::LeaderId) -> Self {
-        openraft::LeaderId::<NodeId> {
+        OpenRaftLeaderId {
             term: value.term,
             node_id: value.node_id,
         }
@@ -106,11 +122,11 @@ impl From<protobuf::LeaderId> for openraft::LeaderId<NodeId> {
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-//                          openraft::LogId<NodeId> <=> protobuf::LogId                           //
+//                          openraft::OpenRaftLogId <=> protobuf::LogId                           //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<LogId<NodeId>> for protobuf::LogId {
-    fn from(value: LogId<NodeId>) -> protobuf::LogId {
+impl From<OpenRaftLogId> for protobuf::LogId {
+    fn from(value: OpenRaftLogId) -> protobuf::LogId {
         protobuf::LogId {
             leader_id: Some(value.leader_id.into()),
             index: value.index,
@@ -118,10 +134,10 @@ impl From<LogId<NodeId>> for protobuf::LogId {
     }
 }
 
-impl TryFrom<protobuf::LogId> for LogId<NodeId> {
+impl TryFrom<protobuf::LogId> for OpenRaftLogId {
     type Error = Error;
-    fn try_from(value: protobuf::LogId) -> Result<LogId<NodeId>> {
-        Ok(LogId {
+    fn try_from(value: protobuf::LogId) -> Result<OpenRaftLogId> {
+        Ok(OpenRaftLogId {
             leader_id: value.leader_id.ok_or(LeaderIdSnafu.build())?.into(),
             index: value.index,
         })
@@ -210,11 +226,11 @@ impl TryFrom<protobuf::Node> for ClusterNode {
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-//               openraft::Membership<NodeId, ClusterNode> <=> protobuf::Membership               //
+//               OpenRaftMembership <=> protobuf::Membership               //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<openraft::Membership<NodeId, ClusterNode>> for protobuf::Membership {
-    fn from(value: openraft::Membership<NodeId, ClusterNode>) -> protobuf::Membership {
+impl From<OpenRaftMembership> for protobuf::Membership {
+    fn from(value: OpenRaftMembership) -> protobuf::Membership {
         protobuf::Membership {
             configs: value
                 .get_joint_config()
@@ -228,10 +244,10 @@ impl From<openraft::Membership<NodeId, ClusterNode>> for protobuf::Membership {
     }
 }
 
-impl TryFrom<protobuf::Membership> for openraft::Membership<NodeId, ClusterNode> {
+impl TryFrom<protobuf::Membership> for OpenRaftMembership {
     type Error = Error;
-    fn try_from(value: protobuf::Membership) -> Result<openraft::Membership<NodeId, ClusterNode>> {
-        Ok(openraft::Membership::<NodeId, ClusterNode>::new(
+    fn try_from(value: protobuf::Membership) -> Result<OpenRaftMembership> {
+        OpenRaftMembership::new(
             // I need a Vec<BTreeSet<NodeId>>
             value.configs.into_iter().map(|s| s.into()).collect(),
             BTreeMap::from_iter(
@@ -241,16 +257,17 @@ impl TryFrom<protobuf::Membership> for openraft::Membership<NodeId, ClusterNode>
                     .map(|(i, n)| n.try_into().map(|n| (i, n)))
                     .collect::<Result<Vec<(NodeId, ClusterNode)>>>()?,
             ),
-        ))
+        )
+        .context(InvalidMembershipSnafu)
     }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-//         openraft::StoredMembership<NodeId, ClusterNode> <=> protobuf::StoredMembership         //
+//         StoredOpenRaftMembership <=> protobuf::StoredMembership         //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<openraft::StoredMembership<NodeId, ClusterNode>> for protobuf::StoredMembership {
-    fn from(value: openraft::StoredMembership<NodeId, ClusterNode>) -> protobuf::StoredMembership {
+impl From<OpenRaftStoredMembership> for protobuf::StoredMembership {
+    fn from(value: OpenRaftStoredMembership) -> protobuf::StoredMembership {
         protobuf::StoredMembership {
             log_id: (*value.log_id()).map(|id| id.into()),
             membership: Some(value.membership().clone().into()),
@@ -258,12 +275,10 @@ impl From<openraft::StoredMembership<NodeId, ClusterNode>> for protobuf::StoredM
     }
 }
 
-impl TryFrom<protobuf::StoredMembership> for openraft::StoredMembership<NodeId, ClusterNode> {
+impl TryFrom<protobuf::StoredMembership> for OpenRaftStoredMembership {
     type Error = Error;
-    fn try_from(
-        value: protobuf::StoredMembership,
-    ) -> Result<openraft::StoredMembership<NodeId, ClusterNode>> {
-        Ok(openraft::StoredMembership::<NodeId, ClusterNode>::new(
+    fn try_from(value: protobuf::StoredMembership) -> Result<OpenRaftStoredMembership> {
+        Ok(OpenRaftStoredMembership::new(
             value.log_id.map(|id| id.try_into()).transpose()?,
             value
                 .membership
@@ -277,8 +292,8 @@ impl TryFrom<protobuf::StoredMembership> for openraft::StoredMembership<NodeId, 
 //                                            Payload                                             //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<openraft::EntryPayload<TypeConfig>> for protobuf::entry::Payload {
-    fn from(value: openraft::EntryPayload<TypeConfig>) -> protobuf::entry::Payload {
+impl From<OpenRaftPayload> for protobuf::entry::Payload {
+    fn from(value: OpenRaftPayload) -> protobuf::entry::Payload {
         use openraft::EntryPayload;
         match value {
             EntryPayload::Blank => protobuf::entry::Payload::Empty(()),
@@ -339,9 +354,9 @@ impl From<openraft::EntryPayload<TypeConfig>> for protobuf::entry::Payload {
     }
 }
 
-impl TryFrom<protobuf::entry::Payload> for openraft::EntryPayload<TypeConfig> {
+impl TryFrom<protobuf::entry::Payload> for OpenRaftPayload {
     type Error = Error;
-    fn try_from(value: protobuf::entry::Payload) -> Result<openraft::EntryPayload<TypeConfig>> {
+    fn try_from(value: protobuf::entry::Payload) -> Result<OpenRaftPayload> {
         Ok(match value {
             protobuf::entry::Payload::Empty(_) => openraft::entry::payload::EntryPayload::Blank,
             protobuf::entry::Payload::Normal(req) => {
@@ -387,20 +402,18 @@ impl TryFrom<protobuf::entry::Payload> for openraft::EntryPayload<TypeConfig> {
                 )
             }
             protobuf::entry::Payload::Membership(membership) => {
-                openraft::entry::payload::EntryPayload::<TypeConfig>::Membership(
-                    membership.try_into()?,
-                )
+                OpenRaftPayload::Membership(membership.try_into()?)
             }
         })
     }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-//                             Entry<TypeConfig> <=> protobuf::Entry                              //
+//                             OpenRaftEntry <=> protobuf::Entry                              //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<Entry<TypeConfig>> for protobuf::Entry {
-    fn from(value: Entry<TypeConfig>) -> protobuf::Entry {
+impl From<OpenRaftEntry> for protobuf::Entry {
+    fn from(value: OpenRaftEntry) -> protobuf::Entry {
         protobuf::Entry {
             log_id: Some(value.log_id.into()),
             payload: Some(value.payload.into()),
@@ -408,10 +421,10 @@ impl From<Entry<TypeConfig>> for protobuf::Entry {
     }
 }
 
-impl TryFrom<protobuf::Entry> for Entry<TypeConfig> {
+impl TryFrom<protobuf::Entry> for OpenRaftEntry {
     type Error = Error;
-    fn try_from(value: protobuf::Entry) -> Result<Entry<TypeConfig>> {
-        Ok(Entry {
+    fn try_from(value: protobuf::Entry) -> Result<OpenRaftEntry> {
+        Ok(OpenRaftEntry {
             log_id: value.log_id.ok_or(LogIdSnafu.build())?.try_into()?,
             payload: value.payload.ok_or(PayloadSnafu.build())?.try_into()?,
         })
@@ -419,11 +432,11 @@ impl TryFrom<protobuf::Entry> for Entry<TypeConfig> {
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-//                                 Vote<NodeId> <=> protobuf::Vote                                //
+//                                 OpenRaftVote <=> protobuf::Vote                                //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<Vote<NodeId>> for protobuf::Vote {
-    fn from(value: Vote<NodeId>) -> protobuf::Vote {
+impl From<OpenRaftVote> for protobuf::Vote {
+    fn from(value: OpenRaftVote) -> protobuf::Vote {
         protobuf::Vote {
             leader_id: Some(value.leader_id.into()),
             committed: value.committed,
@@ -431,10 +444,10 @@ impl From<Vote<NodeId>> for protobuf::Vote {
     }
 }
 
-impl TryFrom<protobuf::Vote> for Vote<NodeId> {
+impl TryFrom<protobuf::Vote> for OpenRaftVote {
     type Error = Error;
-    fn try_from(value: protobuf::Vote) -> Result<Vote<NodeId>> {
-        Ok(Vote::<NodeId> {
+    fn try_from(value: protobuf::Vote) -> Result<OpenRaftVote> {
+        Ok(OpenRaftVote {
             leader_id: value.leader_id.ok_or(LeaderIdSnafu.build())?.into(),
             committed: value.committed,
         })
@@ -466,7 +479,7 @@ impl TryFrom<protobuf::AppendEntriesRequest> for AppendEntriesRequest<TypeConfig
                 .entries
                 .into_iter()
                 .map(|e| e.try_into())
-                .collect::<Result<Vec<Entry<TypeConfig>>>>()?,
+                .collect::<Result<Vec<OpenRaftEntry>>>()?,
             leader_commit: value.leader_commit.map(|id| id.try_into()).transpose()?,
         })
     }
@@ -476,10 +489,10 @@ impl TryFrom<protobuf::AppendEntriesRequest> for AppendEntriesRequest<TypeConfig
 //                                     AppendEntriesResponse                                      //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl TryFrom<openraft::raft::AppendEntriesResponse<NodeId>> for protobuf::AppendEntriesResponse {
+impl TryFrom<AppendEntriesResponse<TypeConfig>> for protobuf::AppendEntriesResponse {
     type Error = Error;
     fn try_from(
-        value: openraft::raft::AppendEntriesResponse<NodeId>,
+        value: AppendEntriesResponse<TypeConfig>,
     ) -> Result<protobuf::AppendEntriesResponse> {
         Ok(protobuf::AppendEntriesResponse {
             payload: Some(match value {
@@ -504,25 +517,25 @@ impl TryFrom<openraft::raft::AppendEntriesResponse<NodeId>> for protobuf::Append
     }
 }
 
-impl TryFrom<protobuf::AppendEntriesResponse> for openraft::raft::AppendEntriesResponse<NodeId> {
+impl TryFrom<protobuf::AppendEntriesResponse> for AppendEntriesResponse<TypeConfig> {
     type Error = Error;
     fn try_from(
         value: protobuf::AppendEntriesResponse,
-    ) -> Result<openraft::raft::AppendEntriesResponse<NodeId>> {
+    ) -> Result<AppendEntriesResponse<TypeConfig>> {
         Ok(match value.payload.ok_or(PayloadSnafu.build())? {
             protobuf::append_entries_response::Payload::Success(_) => {
-                openraft::raft::AppendEntriesResponse::Success
+                AppendEntriesResponse::Success
             }
             protobuf::append_entries_response::Payload::PartialSuccess(log_id) => {
-                openraft::raft::AppendEntriesResponse::PartialSuccess(
+                AppendEntriesResponse::PartialSuccess(
                     log_id.log_id.map(|id| id.try_into()).transpose()?,
                 )
             }
             protobuf::append_entries_response::Payload::Conflict(_) => {
-                openraft::raft::AppendEntriesResponse::Conflict
+                AppendEntriesResponse::Conflict
             }
             protobuf::append_entries_response::Payload::HigherVote(vote) => {
-                openraft::raft::AppendEntriesResponse::HigherVote(vote.try_into()?)
+                AppendEntriesResponse::HigherVote(vote.try_into()?)
             }
         })
     }
@@ -532,8 +545,8 @@ impl TryFrom<protobuf::AppendEntriesResponse> for openraft::raft::AppendEntriesR
 //                  SnapshotMeta<NodeId, ClusterNode> <=> protobuf::SnapshotMeta                  //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<openraft::storage::SnapshotMeta<NodeId, ClusterNode>> for protobuf::SnapshotMeta {
-    fn from(value: openraft::storage::SnapshotMeta<NodeId, ClusterNode>) -> protobuf::SnapshotMeta {
+impl From<LegacySnapshotMeta<TypeConfig>> for protobuf::SnapshotMeta {
+    fn from(value: LegacySnapshotMeta<TypeConfig>) -> protobuf::SnapshotMeta {
         protobuf::SnapshotMeta {
             last_log_id: value.last_log_id.map(|id| id.into()),
             last_membership: Some(protobuf::StoredMembership {
@@ -545,12 +558,10 @@ impl From<openraft::storage::SnapshotMeta<NodeId, ClusterNode>> for protobuf::Sn
     }
 }
 
-impl TryFrom<protobuf::SnapshotMeta> for openraft::storage::SnapshotMeta<NodeId, ClusterNode> {
+impl TryFrom<protobuf::SnapshotMeta> for LegacySnapshotMeta<TypeConfig> {
     type Error = Error;
-    fn try_from(
-        value: protobuf::SnapshotMeta,
-    ) -> Result<openraft::storage::SnapshotMeta<NodeId, ClusterNode>> {
-        Ok(openraft::storage::SnapshotMeta::<NodeId, ClusterNode> {
+    fn try_from(value: protobuf::SnapshotMeta) -> Result<LegacySnapshotMeta<TypeConfig>> {
+        Ok(LegacySnapshotMeta::<TypeConfig> {
             last_log_id: value.last_log_id.map(|id| id.try_into()).transpose()?,
             last_membership: value
                 .last_membership
@@ -565,10 +576,8 @@ impl TryFrom<protobuf::SnapshotMeta> for openraft::storage::SnapshotMeta<NodeId,
 //            InstallSnapshotRequest<TypeConfig> <=> protobuf::InstallSnapshotRequest             //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<openraft::raft::InstallSnapshotRequest<TypeConfig>> for protobuf::InstallSnapshotRequest {
-    fn from(
-        value: openraft::raft::InstallSnapshotRequest<TypeConfig>,
-    ) -> protobuf::InstallSnapshotRequest {
+impl From<InstallSnapshotRequest<TypeConfig>> for protobuf::InstallSnapshotRequest {
+    fn from(value: InstallSnapshotRequest<TypeConfig>) -> protobuf::InstallSnapshotRequest {
         protobuf::InstallSnapshotRequest {
             vote: Some(value.vote.into()),
             meta: Some(value.meta.into()),
@@ -579,14 +588,12 @@ impl From<openraft::raft::InstallSnapshotRequest<TypeConfig>> for protobuf::Inst
     }
 }
 
-impl TryFrom<protobuf::InstallSnapshotRequest>
-    for openraft::raft::InstallSnapshotRequest<TypeConfig>
-{
+impl TryFrom<protobuf::InstallSnapshotRequest> for InstallSnapshotRequest<TypeConfig> {
     type Error = Error;
     fn try_from(
         value: protobuf::InstallSnapshotRequest,
-    ) -> Result<openraft::raft::InstallSnapshotRequest<TypeConfig>> {
-        Ok(openraft::raft::InstallSnapshotRequest::<TypeConfig> {
+    ) -> Result<InstallSnapshotRequest<TypeConfig>> {
+        Ok(InstallSnapshotRequest::<TypeConfig> {
             vote: value.vote.ok_or(VoteSnafu.build())?.try_into()?,
             meta: value.meta.ok_or(MetaSnafu.build())?.try_into()?,
             offset: value.offset,
@@ -600,24 +607,20 @@ impl TryFrom<protobuf::InstallSnapshotRequest>
 //             InstallSnapshotResponse<NodeId> <=> protobuf::InstallSnapshotResponse              //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<openraft::raft::InstallSnapshotResponse<NodeId>> for protobuf::InstallSnapshotResponse {
-    fn from(
-        value: openraft::raft::InstallSnapshotResponse<NodeId>,
-    ) -> protobuf::InstallSnapshotResponse {
+impl From<InstallSnapshotResponse<TypeConfig>> for protobuf::InstallSnapshotResponse {
+    fn from(value: InstallSnapshotResponse<TypeConfig>) -> protobuf::InstallSnapshotResponse {
         protobuf::InstallSnapshotResponse {
             vote: Some(value.vote.into()),
         }
     }
 }
 
-impl TryFrom<protobuf::InstallSnapshotResponse>
-    for openraft::raft::InstallSnapshotResponse<NodeId>
-{
+impl TryFrom<protobuf::InstallSnapshotResponse> for InstallSnapshotResponse<TypeConfig> {
     type Error = Error;
     fn try_from(
         value: protobuf::InstallSnapshotResponse,
-    ) -> Result<openraft::raft::InstallSnapshotResponse<NodeId>> {
-        Ok(openraft::raft::InstallSnapshotResponse::<NodeId> {
+    ) -> Result<InstallSnapshotResponse<TypeConfig>> {
+        Ok(InstallSnapshotResponse::<TypeConfig> {
             vote: value.vote.ok_or(VoteSnafu.build())?.try_into()?,
         })
     }
@@ -627,21 +630,26 @@ impl TryFrom<protobuf::InstallSnapshotResponse>
 //                         VoteRequest<NodeId> <=> protobuf::VoteRequest                          //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<openraft::raft::VoteRequest<NodeId>> for protobuf::VoteRequest {
-    fn from(value: openraft::raft::VoteRequest<NodeId>) -> protobuf::VoteRequest {
+impl From<VoteRequest<TypeConfig>> for protobuf::VoteRequest {
+    fn from(value: VoteRequest<TypeConfig>) -> protobuf::VoteRequest {
         protobuf::VoteRequest {
             vote: Some(value.vote.into()),
             last_log_id: value.last_log_id.map(|id| id.into()),
+            leadership_transfer_from: value.leadership_transfer_from.map(Into::into),
         }
     }
 }
 
-impl TryFrom<protobuf::VoteRequest> for openraft::raft::VoteRequest<NodeId> {
+impl TryFrom<protobuf::VoteRequest> for VoteRequest<TypeConfig> {
     type Error = Error;
-    fn try_from(value: protobuf::VoteRequest) -> Result<openraft::raft::VoteRequest<NodeId>> {
-        Ok(openraft::raft::VoteRequest::<NodeId> {
+    fn try_from(value: protobuf::VoteRequest) -> Result<VoteRequest<TypeConfig>> {
+        Ok(VoteRequest::<TypeConfig> {
             vote: value.vote.ok_or(VoteSnafu.build())?.try_into()?,
             last_log_id: value.last_log_id.map(|id| id.try_into()).transpose()?,
+            leadership_transfer_from: value
+                .leadership_transfer_from
+                .map(TryInto::try_into)
+                .transpose()?,
         })
     }
 }
@@ -650,8 +658,8 @@ impl TryFrom<protobuf::VoteRequest> for openraft::raft::VoteRequest<NodeId> {
 //                        VoteResponse<NodeId> <=> protobuf::VoteResponse                         //
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-impl From<openraft::raft::VoteResponse<NodeId>> for protobuf::VoteResponse {
-    fn from(value: openraft::raft::VoteResponse<NodeId>) -> protobuf::VoteResponse {
+impl From<VoteResponse<TypeConfig>> for protobuf::VoteResponse {
+    fn from(value: VoteResponse<TypeConfig>) -> protobuf::VoteResponse {
         protobuf::VoteResponse {
             vote: Some(value.vote.into()),
             vote_granted: value.vote_granted,
@@ -660,10 +668,10 @@ impl From<openraft::raft::VoteResponse<NodeId>> for protobuf::VoteResponse {
     }
 }
 
-impl TryFrom<protobuf::VoteResponse> for openraft::raft::VoteResponse<NodeId> {
+impl TryFrom<protobuf::VoteResponse> for VoteResponse<TypeConfig> {
     type Error = Error;
-    fn try_from(value: protobuf::VoteResponse) -> Result<openraft::raft::VoteResponse<NodeId>> {
-        Ok(openraft::raft::VoteResponse::<NodeId> {
+    fn try_from(value: protobuf::VoteResponse) -> Result<VoteResponse<TypeConfig>> {
+        Ok(VoteResponse::<TypeConfig> {
             vote: value.vote.ok_or(VoteSnafu.build())?.try_into()?,
             vote_granted: value.vote_granted,
             last_log_id: value.last_log_id.map(|id| id.try_into()).transpose()?,
@@ -695,4 +703,57 @@ pub fn try_into_cache_lookup_request<K: Serialize>(
         cache_id,
         key: rmp_serde::to_vec_named(&key.into()).context(SerSnafu)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn log_id(index: u64) -> OpenRaftLogId {
+        OpenRaftLogId::new(
+            OpenRaftLeaderId {
+                term: 4,
+                node_id: 7,
+            },
+            index,
+        )
+    }
+
+    fn membership() -> OpenRaftMembership {
+        OpenRaftMembership::new(
+            vec![BTreeSet::from([7])],
+            BTreeMap::from([(7, ClusterNode::default())]),
+        )
+        .expect("the voter has a corresponding node")
+    }
+
+    #[test]
+    fn vote_request_round_trip_preserves_leadership_transfer() {
+        let request = VoteRequest::<TypeConfig> {
+            vote: OpenRaftVote::new(5, 8),
+            last_log_id: Some(log_id(13)),
+            leadership_transfer_from: Some(OpenRaftVote::new_committed(4, 7)),
+        };
+
+        let protobuf = protobuf::VoteRequest::from(request.clone());
+        let decoded = VoteRequest::<TypeConfig>::try_from(protobuf)
+            .expect("the generated protobuf should decode");
+
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn legacy_snapshot_metadata_round_trip_preserves_snapshot_id() {
+        let metadata = LegacySnapshotMeta::<TypeConfig> {
+            last_log_id: Some(log_id(13)),
+            last_membership: OpenRaftStoredMembership::new(Some(log_id(12)), membership()),
+            snapshot_id: "snapshot-transfer-17".to_owned(),
+        };
+
+        let protobuf = protobuf::SnapshotMeta::from(metadata.clone());
+        let decoded = LegacySnapshotMeta::<TypeConfig>::try_from(protobuf)
+            .expect("the generated protobuf should decode");
+
+        assert_eq!(decoded, metadata);
+    }
 }

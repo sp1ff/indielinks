@@ -126,7 +126,7 @@ use std::{
     convert::identity,
     error::Error as StdError,
     fmt::Debug,
-    io::Cursor,
+    io::{self, Cursor},
     net::SocketAddr,
     num::NonZero,
     ops::{Bound, RangeBounds},
@@ -137,20 +137,23 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use futures::{prelude::*, stream::iter};
+use futures::prelude::*;
 use itertools::iproduct;
 use non_zero::non_zero;
 use nonempty_collections::IntoNonEmptyIterator;
 use openraft::{
-    Entry, ErrorSubject, ErrorVerb, LogId, LogState, Membership, OptionalSend, Raft, RaftLogId,
-    RaftLogReader, RaftSnapshotBuilder, Snapshot, SnapshotMeta, SnapshotPolicy, StorageIOError,
-    StoredMembership, Vote,
-    error::{ClientWriteError, InstallSnapshotError, RaftError},
-    raft::{
-        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
-        InstallSnapshotResponse, VoteRequest, VoteResponse,
+    ErrorSubject, ErrorVerb, LogState, OptionalSend, Raft, RaftLogReader, RaftSnapshotBuilder,
+    ReadPolicy, SnapshotPolicy,
+    async_runtime::WatchReceiver,
+    error::{ClientWriteError, LinearizableReadError, RaftError},
+    storage::{IOFlushed, RaftLogStorage, RaftStateMachine},
+    type_config::alias::{
+        EntryOf, LogIdOf, MembershipOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
     },
-    storage::{LogFlushed, RaftLogStorage, RaftStateMachine},
+};
+use openraft_legacy::network_v1::{
+    AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError, InstallSnapshotRequest,
+    InstallSnapshotResponse, SnapshotReceiverFactory,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use snafu::{Backtrace, OptionExt, ResultExt, Snafu};
@@ -161,12 +164,20 @@ use typenum::Unsigned;
 use xxhash_rust::xxh64::Xxh64Builder;
 
 use crate::{
-    network::{Client, ClientFactory, Network},
+    network::{AppendEntriesRequest, Client, ClientFactory, Network, VoteRequest, VoteResponse},
     types::{
         CacheId, ClusterNode, NUMBER_OF_CACHE_SLOTS, NodeId, Request, Response, SlotIndex,
         TypeConfig,
     },
 };
+
+type Entry = EntryOf<TypeConfig>;
+type LogId = LogIdOf<TypeConfig>;
+type Membership = MembershipOf<TypeConfig>;
+type Snapshot = SnapshotOf<TypeConfig, Cursor<Vec<u8>>>;
+type SnapshotMeta = SnapshotMetaOf<TypeConfig>;
+type StoredMembership = StoredMembershipOf<TypeConfig>;
+type Vote = VoteOf<TypeConfig>;
 
 pub use openraft::{ChangeMembers, StorageError, raft::ClientWriteResponse};
 
@@ -178,8 +189,8 @@ pub use openraft::{ChangeMembers, StorageError, raft::ClientWriteResponse};
 pub enum Error {
     #[snafu(display("Failed to change cluster membership: {source}"))]
     ChangeMembership {
-        #[snafu(source(from(RaftError<NodeId, ClientWriteError<NodeId, ClusterNode>>, Box::new)))]
-        source: Box<RaftError<NodeId, ClientWriteError<NodeId, ClusterNode>>>,
+        #[snafu(source(from(RaftError<TypeConfig, ClientWriteError<TypeConfig>>, Box::new)))]
+        source: Box<RaftError<TypeConfig, ClientWriteError<TypeConfig>>>,
     },
     #[snafu(display("Invalid configuration: {source}"))]
     Config {
@@ -190,14 +201,14 @@ pub enum Error {
     EmptyRing { backtrace: Backtrace },
     #[snafu(display("While checking for an initial snapshot, {source}"))]
     InitialSnapshot {
-        #[snafu(source(from(StorageError<NodeId>, Box::new)))]
-        source: Box<StorageError<NodeId>>,
+        #[snafu(source(from(StorageError<TypeConfig>, Box::new)))]
+        source: Box<StorageError<TypeConfig>>,
         backtrace: Backtrace,
     },
     #[snafu(display("While installing the initial snapshot, {source}"))]
     InstallInitialSnapshot {
-        #[snafu(source(from(StorageError<NodeId>, Box::new)))]
-        source: Box<StorageError<NodeId>>,
+        #[snafu(source(from(StorageError<TypeConfig>, Box::new)))]
+        source: Box<StorageError<TypeConfig>>,
         backtrace: Backtrace,
     },
     #[snafu(display("Unknown Node ID {node_id}"))]
@@ -209,33 +220,36 @@ pub enum Error {
     NoNodes { backtrace: Backtrace },
     #[snafu(display("Failed to create the Raft: {source}"))]
     Raft {
-        #[snafu(source(from(openraft::error::Fatal<NodeId>, Box::new)))]
-        source: Box<openraft::error::Fatal<NodeId>>,
+        #[snafu(source(from(openraft::error::RaftError<
+                TypeConfig,
+                openraft::ConfigError,
+            >, Box::new)))]
+        source: Box<openraft::error::RaftError<TypeConfig, openraft::ConfigError>>,
     },
     #[snafu(display("Failed to initialize the Raft: {source}"))]
     RaftInit {
         #[snafu(source(from(openraft::error::RaftError<
-                NodeId,
-                openraft::error::InitializeError<NodeId, ClusterNode>,
+                TypeConfig,
+                openraft::error::InitializeError<TypeConfig>,
             >, Box::new)))]
         source: Box<
-            openraft::error::RaftError<
-                NodeId,
-                openraft::error::InitializeError<NodeId, ClusterNode>,
-            >,
+            openraft::error::RaftError<TypeConfig, openraft::error::InitializeError<TypeConfig>>,
         >,
+    },
+    #[snafu(display("Failed to confirm Raft leadership: {source}"))]
+    RaftRead {
+        #[snafu(source(from(RaftError<TypeConfig, LinearizableReadError<TypeConfig>>, Box::new)))]
+        source: Box<RaftError<TypeConfig, LinearizableReadError<TypeConfig>>>,
+        backtrace: Backtrace,
     },
     #[snafu(display("Raft client write failed; {source}"))]
     RaftWrite {
         #[snafu(source(from(openraft::error::RaftError<
-                NodeId,
-                openraft::error::ClientWriteError<NodeId, ClusterNode>,
+                TypeConfig,
+                openraft::error::ClientWriteError<TypeConfig>,
             >, Box::new)))]
         source: Box<
-            openraft::error::RaftError<
-                NodeId,
-                openraft::error::ClientWriteError<NodeId, ClusterNode>,
-            >,
+            openraft::error::RaftError<TypeConfig, openraft::error::ClientWriteError<TypeConfig>>,
         >,
         backtrace: Backtrace,
     },
@@ -280,29 +294,29 @@ where
 }
 
 // Combinator trait to keep the `OptionalSend` trait bound on a dyn-compatible trait method, below
-pub trait LogEntryIterator: Iterator<Item = Entry<TypeConfig>> + OptionalSend {}
+pub trait LogEntryIterator: Iterator<Item = Entry> + OptionalSend {}
 
-impl<T> LogEntryIterator for T where T: Iterator<Item = Entry<TypeConfig>> + OptionalSend {}
+impl<T> LogEntryIterator for T where T: Iterator<Item = Entry> + OptionalSend {}
 
-/// Convenience type for serializing [Snapshot]s
+/// Convenience type for serializing [openraft::storage::Snapshot]s
 #[derive(Clone, Debug, Serialize)]
 pub struct StoredSnapshotRef<'a> {
-    pub meta: &'a SnapshotMeta<NodeId, ClusterNode>,
+    pub meta: &'a SnapshotMeta,
     pub snapshot: &'a [u8],
 }
 
-/// Convenience type for deserializing [Snapshot]s
+/// Convenience type for deserializing [openraft::storage::Snapshot]s
 #[derive(Clone, Debug, Deserialize)]
 pub struct StoredSnapshot {
-    pub meta: SnapshotMeta<NodeId, ClusterNode>,
+    pub meta: SnapshotMeta,
     pub snapshot: Vec<u8>,
 }
 
-impl From<StoredSnapshot> for Snapshot<TypeConfig> {
+impl From<StoredSnapshot> for Snapshot {
     fn from(value: StoredSnapshot) -> Self {
         Snapshot {
             meta: value.meta,
-            snapshot: Box::new(Cursor::new(value.snapshot)),
+            snapshot: Cursor::new(value.snapshot),
         }
     }
 }
@@ -321,9 +335,9 @@ pub trait Backend {
     async fn append(
         &self,
         entries: &mut dyn LogEntryIterator,
-    ) -> StdResult<(), StorageError<NodeId>>;
+    ) -> StdResult<(), StorageError<TypeConfig>>;
     /// Remove all state in the backing store; used only for testing, at the time of this writing
-    async fn drop_all_rows(&self) -> StdResult<(), StorageError<NodeId>>;
+    async fn drop_all_rows(&self) -> StdResult<(), StorageError<TypeConfig>>;
     /// Returns the last deleted log id and the last log id.
     ///
     /// Per the [openraft] [docs], "The \[implementation\] should *not* consider the applied log id in
@@ -331,23 +345,33 @@ pub trait Backend {
     /// entry, or the last_purged_log_id if there is no entry at all."
     ///
     /// [docs]: https://docs.rs/openraft/latest/openraft/storage/trait.RaftLogStorage.html#tymethod.get_log_state
-    async fn get_log_state(&self) -> StdResult<LogState<TypeConfig>, StorageError<NodeId>>;
+    async fn get_log_state(&self) -> StdResult<LogState<TypeConfig>, StorageError<TypeConfig>>;
     /// Remove all logs up to & including `log_id`. This must not leave a "hole" in the logs.
-    async fn purge(&self, log_id: LogId<NodeId>) -> StdResult<(), StorageError<NodeId>>;
+    async fn purge(&self, log_id: LogId) -> StdResult<(), StorageError<TypeConfig>>;
     /// Read a [StoredSnapshot] to storage, if it exists
-    async fn read_snapshot(&self) -> StdResult<Option<Snapshot<TypeConfig>>, StorageError<NodeId>>;
-    /// Return the most recently saved [Vote], if it exists.
-    async fn read_vote(&self) -> StdResult<Option<Vote<NodeId>>, StorageError<NodeId>>;
+    async fn read_snapshot(&self) -> StdResult<Option<Snapshot>, StorageError<TypeConfig>>;
+    /// Return the most recently saved [openraft::Vote], if it exists.
+    async fn read_vote(&self) -> StdResult<Option<Vote>, StorageError<TypeConfig>>;
+    /// Return the most recently saved committed log identifier, if it exists.
+    async fn read_committed(&self) -> StdResult<Option<LogId>, StorageError<TypeConfig>>;
     /// Save a [StoredSnapshot] to storage
     async fn save_snapshot(
         &self,
-        meta: &SnapshotMeta<NodeId, ClusterNode>,
+        meta: &SnapshotMeta,
         snapshot_bytes: &[u8],
-    ) -> StdResult<(), StorageError<NodeId>>;
-    /// Save a [Vote] to storage; the [Vote] must be committed to backing storage on return.
-    async fn save_vote(&self, vote: &Vote<NodeId>) -> StdResult<(), StorageError<NodeId>>;
-    /// Remove all logs since `log_id`, inclusive. This must not leave a "hole" in the log.
-    async fn truncate(&self, log_id: LogId<NodeId>) -> StdResult<(), StorageError<NodeId>>;
+    ) -> StdResult<(), StorageError<TypeConfig>>;
+    /// Save an [openraft::Vote] to storage; it must be committed to backing storage on return.
+    async fn save_vote(&self, vote: &Vote) -> StdResult<(), StorageError<TypeConfig>>;
+    /// Save the committed log identifier so the transient state machine can be recovered.
+    async fn save_committed(
+        &self,
+        committed: Option<LogId>,
+    ) -> StdResult<(), StorageError<TypeConfig>>;
+    /// Remove all logs after `last_log_id`, retaining it. `None` removes every log.
+    async fn truncate_after(
+        &self,
+        last_log_id: Option<LogId>,
+    ) -> StdResult<(), StorageError<TypeConfig>>;
     /// Get a series of log entries from storage.
     ///
     /// The [openraft] [docs] promise "The start value is inclusive in the search and the stop value
@@ -358,14 +382,14 @@ pub trait Backend {
         &self,
         lower_bound: Bound<&u64>,
         upper_bound: Bound<&u64>,
-    ) -> StdResult<Vec<Entry<TypeConfig>>, StorageError<NodeId>>;
+    ) -> StdResult<Vec<Entry>, StorageError<TypeConfig>>;
 }
 
 #[async_trait]
 trait BackendExt: Backend {
-    async fn append_from<I>(&self, entries: I) -> StdResult<(), StorageError<NodeId>>
+    async fn append_from<I>(&self, entries: I) -> StdResult<(), StorageError<TypeConfig>>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
         let mut entries = entries.into_iter();
@@ -376,13 +400,20 @@ trait BackendExt: Backend {
 impl<T: Backend + ?Sized> BackendExt for T {}
 
 pub fn to_storage_io_err(
-    subject: ErrorSubject<NodeId>,
+    subject: ErrorSubject<TypeConfig>,
     verb: ErrorVerb,
     source: impl Into<openraft::AnyError>,
-) -> StorageError<NodeId> {
-    StorageError::<NodeId>::IO {
-        source: StorageIOError::<NodeId>::new(subject, verb, source),
-    }
+) -> StorageError<TypeConfig> {
+    let source = source.into();
+    StorageError::<TypeConfig>::new(
+        subject,
+        verb,
+        <openraft::impls::BoxedErrorSource as openraft::errors::ErrorSource>::from_error(&source),
+    )
+}
+
+fn into_io_error(error: StorageError<TypeConfig>) -> io::Error {
+    io::Error::other(error)
 }
 
 /// The [indielinks-cache](crate) [Raft] log storage
@@ -423,45 +454,50 @@ impl LogStore {
 }
 
 impl RaftLogReader<TypeConfig> for LogStore {
-    async fn try_get_log_entries<R>(
-        &mut self,
-        range: R,
-    ) -> StdResult<Vec<Entry<TypeConfig>>, StorageError<NodeId>>
+    async fn try_get_log_entries<R>(&mut self, range: R) -> io::Result<Vec<Entry>>
     where
         R: RangeBounds<u64> + Clone + Debug + OptionalSend,
     {
         self.backend
             .try_get_log_entries(range.start_bound(), range.end_bound())
             .await
+            .map_err(into_io_error)
+    }
+
+    async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
+        self.backend.read_vote().await.map_err(into_io_error)
     }
 }
 
 impl RaftLogStorage<TypeConfig> for LogStore {
     type LogReader = Self;
 
-    async fn get_log_state(&mut self) -> StdResult<LogState<TypeConfig>, StorageError<NodeId>> {
-        self.backend.get_log_state().await
+    async fn get_log_state(&mut self) -> io::Result<LogState<TypeConfig>> {
+        self.backend.get_log_state().await.map_err(into_io_error)
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> StdResult<(), StorageError<NodeId>> {
-        self.backend.save_vote(vote).await
+    async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
+        self.backend.save_vote(vote).await.map_err(into_io_error)
     }
 
-    async fn read_vote(&mut self) -> StdResult<Option<Vote<NodeId>>, StorageError<NodeId>> {
-        self.backend.read_vote().await
+    async fn save_committed(&mut self, committed: Option<LogId>) -> io::Result<()> {
+        self.backend
+            .save_committed(committed)
+            .await
+            .map_err(into_io_error)
     }
 
-    async fn append<I>(
-        &mut self,
-        entries: I,
-        callback: LogFlushed<TypeConfig>,
-    ) -> StdResult<(), StorageError<NodeId>>
+    async fn read_committed(&mut self) -> io::Result<Option<LogId>> {
+        self.backend.read_committed().await.map_err(into_io_error)
+    }
+
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<TypeConfig>) -> io::Result<()>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
         // The openraft docs hint at copying `entries` into memory, returning immedately thereafter,
@@ -469,17 +505,23 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         // store. However: "when this method returns, the entries must be readable, i.e., a
         // LogReader can read these entries" We keep no in-memory copy in this implementation, so
         // our only feasible approach is to persist them in-line, then invoke `callback`.
-        self.backend.append_from(entries).await?;
-        callback.log_io_completed(Ok(()));
+        self.backend
+            .append_from(entries)
+            .await
+            .map_err(into_io_error)?;
+        callback.io_completed(Ok(()));
         Ok(())
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> StdResult<(), StorageError<NodeId>> {
-        self.backend.truncate(log_id).await
+    async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> io::Result<()> {
+        self.backend
+            .truncate_after(last_log_id)
+            .await
+            .map_err(into_io_error)
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> StdResult<(), StorageError<NodeId>> {
-        self.backend.purge(log_id).await
+    async fn purge(&mut self, log_id: LogId) -> io::Result<()> {
+        self.backend.purge(log_id).await.map_err(into_io_error)
     }
 }
 
@@ -524,8 +566,8 @@ impl Hasher {
 // it by hand.
 #[derive(Clone)]
 struct StateMachineData {
-    last_applied_log: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, ClusterNode>,
+    last_applied_log: Option<LogId>,
+    last_membership: StoredMembership,
     hasher: Hasher,
     num_virtual: NonZero<usize>,
     // The hash ring for our distributed KV store
@@ -615,21 +657,7 @@ impl StateMachineStorage {
         data: Arc<RwLock<StateMachineData>>,
         backend: Arc<dyn Backend + Send + Sync>,
     ) -> Result<Self> {
-        let maybe_snapshot = backend
-            .read_snapshot()
-            .await
-            .context(InitialSnapshotSnafu)?;
-        let mut this = Self { data, backend };
-        if let Some(snapshot) = maybe_snapshot {
-            debug!(
-                "Installing extant snapshot {} into the new StateMachineStorage",
-                snapshot.meta.snapshot_id
-            );
-            this.install_snapshot(&snapshot.meta, snapshot.snapshot)
-                .await
-                .context(InstallInitialSnapshotSnafu)?;
-        }
-        Ok(this)
+        Ok(Self { data, backend })
     }
 
     async fn initialize<N, S>(&self, nodes: N, num_virtual: NonZero<usize>, slots: S)
@@ -667,10 +695,7 @@ impl StateMachineStorage {
     // Clippy is complaining about the size of the return value on nighly, but I don't controll this
     // signature.
     #[allow(clippy::result_large_err)]
-    async fn process_entry(
-        &self,
-        entry: Entry<TypeConfig>,
-    ) -> StdResult<Response, StorageError<NodeId>> {
+    async fn process_entry(&self, entry: Entry) -> StdResult<Response, StorageError<TypeConfig>> {
         info!(
             "Replicating {} to this State Machine: {:?}",
             entry.log_id, entry
@@ -737,9 +762,9 @@ impl StateMachineStorage {
     #[allow(clippy::result_large_err)]
     async fn update_membership(
         &self,
-        log_id: LogId<NodeId>,
-        membership: Membership<NodeId, ClusterNode>,
-    ) -> StdResult<Response, StorageError<NodeId>> {
+        log_id: LogId,
+        membership: Membership,
+    ) -> StdResult<Response, StorageError<TypeConfig>> {
         debug!("StateMachineStorage::update_membership: {log_id}, {membership:?}");
         // Cluster membership has changed-- the first time this happens is when the
         // cluster is initialized-- record this:
@@ -753,28 +778,25 @@ impl StateMachineStorage {
     }
 }
 
-// Now, what the heck *is* a `Snapshot`, anyway? Well, we have:
+// Now, what the heck *is* a `Snapshot`, anyway? Well, OpenRaft 0.10 has:
 //
-//     pub struct Snapshot<C: RaftTypeConfig>
+//     pub struct Snapshot<CLID, M, SD>
 //     {
-//         pub meta: SnapshotMeta<C::NodeId, C::Node>,
-//         pub snapshot: Box<C::SnapshotData>,
+//         pub meta: SnapshotMeta<CLID, M>,
+//         pub snapshot: SD,
 //     }
 //
 // so it's "metadata + data". Fine. Let's look at `SnapshotMeta`:
 //
-//     pub struct SnapshotMeta<NID: NodeId, N: Node>
+//     pub struct SnapshotMeta<CLID, M>
 //     {
-//         pub last_log_id: Option<LogId<NID>>,
-//         pub last_membership: StoredMembership<NID, N>,
-//         pub snapshot_id: SnapshotId,
+//         pub last_log_id: Option<LogId<CLID>>,
+//         pub last_membership: StoredMembership<CLID, M>,
 //     }
 //
-// so the metadata consists of the last log ID to be incorporated into this snapshot, the last
-// membership status known to this snapshot, and an identifier-- not sure what the requirements on
-// that last one are. Otherwise, again fine. Ah:
-// <https://docs.rs/openraft/latest/openraft/type.SnapshotId.html> it just needs to be "globally
-// unique".
+// so the metadata consists of the last log ID incorporated into this snapshot and the last
+// membership status known to it. The legacy network protocol adds its own snapshot identifier
+// while transferring the data in chunks.
 
 // Newtype for serializing application-specific state machine state to the `snapshot` field of a
 // `Snapshot`
@@ -795,6 +817,8 @@ struct SnapshotStateRef<'a> {
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for StateMachineStorage {
+    type SnapshotData = Cursor<Vec<u8>>;
+
     /// Per the
     /// [docs](https://docs.rs/openraft/latest/openraft/storage/trait.RaftSnapshotBuilder.html#tymethod.build_snapshot):
     /// "A snapshot has to contain state of all applied log, including membership. Usually it is
@@ -811,7 +835,7 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStorage {
     /// 1. build a snapshot of our current state
     /// 2. save a copy into `current_snapshot`
     /// 3. return the snapshot
-    async fn build_snapshot(&mut self) -> StdResult<Snapshot<TypeConfig>, StorageError<NodeId>> {
+    async fn build_snapshot(&mut self) -> io::Result<Snapshot> {
         debug!("RaftSnapshotBuilder::build_snapshot");
 
         let data = self.data.read().await;
@@ -821,27 +845,28 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStorage {
             ring: &data.ring,
             slots: &data.slots,
         })
-        .map_err(|e| StorageIOError::read_state_machine(&e))?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
-        let meta = SnapshotMeta::<NodeId, ClusterNode> {
+        let meta = SnapshotMeta {
             last_log_id: data.last_applied_log,
             last_membership: data.last_membership.clone(),
-            snapshot_id: uuid::Uuid::new_v4().to_string(),
         };
 
         self.backend
             .save_snapshot(&meta, snapshot_bytes.as_slice())
-            .await?;
+            .await
+            .map_err(into_io_error)?;
 
-        Ok(Snapshot::<TypeConfig> {
+        Ok(Snapshot {
             meta,
-            snapshot: Box::new(Cursor::new(snapshot_bytes)),
+            snapshot: Cursor::new(snapshot_bytes),
         })
     }
 }
 
 /// The Big Tuna-- [RaftStateMachine]
 impl RaftStateMachine<TypeConfig> for StateMachineStorage {
+    type SnapshotData = Cursor<Vec<u8>>;
     type SnapshotBuilder = Self;
 
     /// "[Return] the last applied log id which is recorded in state machine, and the last applied
@@ -851,12 +876,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStorage {
     /// Nb. "It is all right to return a membership with greater log id than the
     /// last-applied-log-id. Because upon startup, the last membership will be loaded by scanning
     /// logs from the last-applied-log-id."-- ibid.
-    async fn applied_state(
-        &mut self,
-    ) -> StdResult<
-        (Option<LogId<NodeId>>, StoredMembership<NodeId, ClusterNode>),
-        StorageError<NodeId>,
-    > {
+    async fn applied_state(&mut self) -> io::Result<(Option<LogId>, StoredMembership)> {
         debug!("RaftStateMachine::applied_state");
         let data = self.data.read().await;
         debug!(
@@ -884,32 +904,25 @@ impl RaftStateMachine<TypeConfig> for StateMachineStorage {
     /// - An implementation with persistent snapshot: apply() does not have to persist state on
     ///   disk. But every snapshot has to be persistent. And when starting up the application, the
     ///   state machine should be rebuilt from the last snapshot.""
-    async fn apply<I>(&mut self, entries: I) -> StdResult<Vec<Response>, StorageError<NodeId>>
+    async fn apply<Strm>(&mut self, mut entries: Strm) -> io::Result<()>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
-        I::IntoIter: OptionalSend,
+        Strm: Stream<Item = io::Result<openraft::storage::EntryResponder<TypeConfig>>>
+            + Unpin
+            + OptionalSend,
     {
         debug!("RaftStateMachine::apply");
-        iter(entries)
-            .then(|entry| self.process_entry(entry))
-            .try_collect::<Vec<Response>>()
-            .await
+        while let Some((entry, responder)) = entries.try_next().await? {
+            let response = self.process_entry(entry).await.map_err(into_io_error)?;
+            if let Some(responder) = responder {
+                responder.send(response);
+            }
+        }
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         debug!("RaftStateMachine::get_snapshot_builder");
         self.clone()
-    }
-
-    /// I'm still confused as to this method. The [docs] merely say "Create a new blank snapshot,
-    /// returning a writable handle to the snapshot object."
-    ///
-    /// [docs]: https://docs.rs/openraft/latest/openraft/storage/trait.RaftStateMachine.html#tymethod.begin_receiving_snapshot
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> StdResult<Box<Cursor<Vec<u8>>>, StorageError<NodeId>> {
-        debug!("RaftStateMachine::begin_receiving_snapshot");
-        Ok(Box::new(Cursor::new(Vec::new())))
     }
 
     /// Install a snapshot which has finished streaming from the leader.
@@ -924,9 +937,9 @@ impl RaftStateMachine<TypeConfig> for StateMachineStorage {
     /// `StateMachine` from the given snapshot, and store the snapshot as the "current" snapshot.
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<NodeId, ClusterNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> StdResult<(), StorageError<NodeId>> {
+        meta: &SnapshotMeta,
+        snapshot: Cursor<Vec<u8>>,
+    ) -> io::Result<()> {
         info!("Installing snapshot: {meta:?}");
         // I guess we'll deserialize, first, since that's fallible.
         let SnapshotState {
@@ -934,9 +947,12 @@ impl RaftStateMachine<TypeConfig> for StateMachineStorage {
             ring,
             slots,
         } = serde_json::from_slice(snapshot.get_ref())
-            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         // Store the snapshot durably.
-        self.backend.save_snapshot(meta, snapshot.get_ref()).await?;
+        self.backend
+            .save_snapshot(meta, snapshot.get_ref())
+            .await
+            .map_err(into_io_error)?;
 
         // Finally, copy all the data over to our current state.
         let mut data = self.data.write().await;
@@ -965,11 +981,18 @@ impl RaftStateMachine<TypeConfig> for StateMachineStorage {
     /// the most recent one, laying around on disk. It also seems possible that we have yet to
     /// create one, which is why we return an `Option`. That said, the raft-kv-memstore sample just
     /// keeps one in-memory and returns a copy on demand (?)
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> StdResult<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
+    async fn get_current_snapshot(&mut self) -> io::Result<Option<Snapshot>> {
         debug!("RaftStateMachine::get_current_snapshot");
-        self.backend.read_snapshot().await
+        self.backend.read_snapshot().await.map_err(into_io_error)
+    }
+}
+
+impl SnapshotReceiverFactory<TypeConfig> for StateMachineStorage {
+    type SnapshotReceiver = Cursor<Vec<u8>>;
+
+    async fn begin_receiving_snapshot(&mut self) -> io::Result<Self::SnapshotReceiver> {
+        debug!("SnapshotReceiverFactory::begin_receiving_snapshot");
+        Ok(Cursor::new(Vec::new()))
     }
 }
 
@@ -982,11 +1005,12 @@ impl RaftStateMachine<TypeConfig> for StateMachineStorage {
 #[derive(Debug, Default)]
 struct InMemoryRaftStorage {
     /// The Raft log
-    log: BTreeMap<u64, Entry<TypeConfig>>,
+    log: BTreeMap<u64, Entry>,
     /// The current granted vote.
-    vote: Option<Vote<NodeId>>,
-    last_purged_log_id: Option<LogId<NodeId>>,
-    snapshot: Option<Snapshot<TypeConfig>>,
+    vote: Option<Vote>,
+    committed: Option<LogId>,
+    last_purged_log_id: Option<LogId>,
+    snapshot: Option<Snapshot>,
 }
 
 // An in-memory [Backend] implementation; primarily intended for testing. Construct via `Default`.
@@ -1016,23 +1040,24 @@ impl Backend for InMemoryBackend {
     async fn append(
         &self,
         entries: &mut dyn LogEntryIterator,
-    ) -> StdResult<(), StorageError<NodeId>> {
+    ) -> StdResult<(), StorageError<TypeConfig>> {
         self.inner
             .write()
             .await
             .log
-            .extend(entries.map(|entry| (entry.get_log_id().index, entry)));
+            .extend(entries.map(|entry| (entry.log_id.index, entry)));
         Ok(())
     }
-    async fn drop_all_rows(&self) -> StdResult<(), StorageError<NodeId>> {
+    async fn drop_all_rows(&self) -> StdResult<(), StorageError<TypeConfig>> {
         let mut this = self.inner.write().await;
         this.log.clear();
         this.vote = None;
+        this.committed = None;
         this.last_purged_log_id = None;
         this.snapshot = None;
         Ok(())
     }
-    async fn get_log_state(&self) -> StdResult<LogState<TypeConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&self) -> StdResult<LogState<TypeConfig>, StorageError<TypeConfig>> {
         let this = self.inner.read().await;
         Ok(LogState {
             last_purged_log_id: this.last_purged_log_id,
@@ -1040,12 +1065,12 @@ impl Backend for InMemoryBackend {
                 .log
                 .iter()
                 .next_back()
-                .map(|(_, ent)| *ent.get_log_id())
+                .map(|(_, entry)| entry.log_id)
                 .or(this.last_purged_log_id),
         })
     }
     /// Remove all logs up to & including `log_id`. This must not leave a "hole" in the logs.
-    async fn purge(&self, log_id: LogId<NodeId>) -> StdResult<(), StorageError<NodeId>> {
+    async fn purge(&self, log_id: LogId) -> StdResult<(), StorageError<TypeConfig>> {
         let mut this = self.inner.write().await;
 
         assert!(this.last_purged_log_id.as_ref() <= Some(&log_id));
@@ -1065,41 +1090,55 @@ impl Backend for InMemoryBackend {
         Ok(())
     }
     /// Read a [StoredSnapshot] to storage, if it exists
-    async fn read_snapshot(&self) -> StdResult<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
+    async fn read_snapshot(&self) -> StdResult<Option<Snapshot>, StorageError<TypeConfig>> {
         Ok(self.inner.read().await.snapshot.clone())
     }
-    /// Return the most recently saved [Vote], if it exists.
-    async fn read_vote(&self) -> StdResult<Option<Vote<NodeId>>, StorageError<NodeId>> {
+    /// Return the most recently saved [openraft::Vote], if it exists.
+    async fn read_vote(&self) -> StdResult<Option<Vote>, StorageError<TypeConfig>> {
         Ok(self.inner.read().await.vote)
+    }
+    async fn read_committed(&self) -> StdResult<Option<LogId>, StorageError<TypeConfig>> {
+        Ok(self.inner.read().await.committed)
     }
     /// Save a [StoredSnapshot] to storage
     async fn save_snapshot(
         &self,
-        meta: &SnapshotMeta<NodeId, ClusterNode>,
+        meta: &SnapshotMeta,
         snapshot_bytes: &[u8],
-    ) -> StdResult<(), StorageError<NodeId>> {
+    ) -> StdResult<(), StorageError<TypeConfig>> {
         self.inner.write().await.snapshot = Some(Snapshot {
             meta: meta.clone(),
-            snapshot: Box::new(Cursor::new(snapshot_bytes.to_vec())),
+            snapshot: Cursor::new(snapshot_bytes.to_vec()),
         });
         Ok(())
     }
-    /// Save a [Vote] to storage; the [Vote] must be committed to backing storage on return.
-    async fn save_vote(&self, vote: &Vote<NodeId>) -> StdResult<(), StorageError<NodeId>> {
+    /// Save an [openraft::Vote] to storage; it must be committed to backing storage on return.
+    async fn save_vote(&self, vote: &Vote) -> StdResult<(), StorageError<TypeConfig>> {
         // In this implementation, we of course don't write to disk:
         self.inner.write().await.vote = Some(*vote);
         Ok(())
     }
-    /// Remove all logs since `log_id`, inclusive. This must not leave a "hole" in the log.
-    async fn truncate(&self, log_id: LogId<NodeId>) -> StdResult<(), StorageError<NodeId>> {
+    async fn save_committed(
+        &self,
+        committed: Option<LogId>,
+    ) -> StdResult<(), StorageError<TypeConfig>> {
+        self.inner.write().await.committed = committed;
+        Ok(())
+    }
+    /// Remove all logs after `last_log_id`, retaining it. `None` removes every log.
+    async fn truncate_after(
+        &self,
+        last_log_id: Option<LogId>,
+    ) -> StdResult<(), StorageError<TypeConfig>> {
         let mut this = self.inner.write().await;
+        let first_removed = last_log_id.map(|log_id| log_id.index + 1).unwrap_or(0);
         let to_be_removed = this
             .log
             // Weirdly (to me), the openraft examples use the log *index* as a unique identifier
             // when serializing entries. For instance, the in-memory implementatino indexes its map
             // using the index, not the entire `LogId` (despite the fact that `LogId` implements
             // `Ord`).
-            .range(log_id.index..)
+            .range(first_removed..)
             .map(|(k, _)| k)
             .cloned()
             .collect::<Vec<_>>();
@@ -1118,7 +1157,7 @@ impl Backend for InMemoryBackend {
         &self,
         lower_bound: Bound<&u64>,
         upper_bound: Bound<&u64>,
-    ) -> StdResult<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+    ) -> StdResult<Vec<Entry>, StorageError<TypeConfig>> {
         self.inner
             .read()
             .await
@@ -1135,7 +1174,7 @@ impl Backend for InMemoryBackend {
 // their `Backend` implementation.
 pub mod test_backend_implementations {
 
-    use openraft::testing::{StoreBuilder, Suite};
+    use openraft::testing::log::{StoreBuilder, Suite};
 
     use super::*;
 
@@ -1164,7 +1203,7 @@ pub mod test_backend_implementations {
     impl StoreBuilder<TypeConfig, LogStore, StateMachineStorage, Dropper> for Builder {
         async fn build(
             &self,
-        ) -> StdResult<(Dropper, LogStore, StateMachineStorage), StorageError<NodeId>> {
+        ) -> StdResult<(Dropper, LogStore, StateMachineStorage), StorageError<TypeConfig>> {
             let log_storage = LogStore::new(self.backend.clone());
 
             let state_machine_data = Arc::new(RwLock::new(StateMachineData::default()));
@@ -1198,10 +1237,10 @@ pub mod test_backend_implementations {
 
     /// [indielinks-cache] callers can test their backends here
     // Boxed result due to clippy::result-large-err
-    pub fn test_backend(
+    pub async fn test_backend(
         backend: Arc<dyn Backend + Send + Sync>,
-    ) -> StdResult<(), Box<StorageError<NodeId>>> {
-        Suite::test_all(Builder { backend }).map_err(Box::new)
+    ) -> StdResult<(), Box<StorageError<TypeConfig>>> {
+        Suite::test_all(Builder { backend }).await.map_err(Box::new)
     }
 }
 
@@ -1212,10 +1251,13 @@ pub mod test {
 
     use super::*;
 
-    #[test_log::test]
-    #[test]
-    fn test_in_memory_backend() {
-        assert!(test_backend(Arc::new(InMemoryBackend::default())).is_ok());
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_in_memory_backend() {
+        assert!(
+            test_backend(Arc::new(InMemoryBackend::default()))
+                .await
+                .is_ok()
+        );
     }
 }
 
@@ -1322,7 +1364,7 @@ impl ConfigurationBuilder {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Metrics {
     pub id: NodeId,
-    pub raft: openraft::metrics::RaftMetrics<NodeId, ClusterNode>,
+    pub raft: openraft::metrics::RaftMetrics<TypeConfig>,
 }
 
 // I originally couldn't see a case where you'd want more than one "cluster node" in a process, and
@@ -1347,7 +1389,7 @@ pub struct Metrics {
 /// shared, mutable ownership.
 pub struct CacheNode<F: ClientFactory> {
     id: NodeId,
-    raft: Raft<TypeConfig>,
+    raft: Raft<TypeConfig, StateMachineStorage>,
     state: Arc<RwLock<StateMachineData>>,
     factory: F,
     clients: HashMap<NodeId, F::CacheClient>,
@@ -1412,7 +1454,7 @@ where
         blocking: bool,
     ) -> StdResult<
         ClientWriteResponse<TypeConfig>,
-        Box<RaftError<NodeId, ClientWriteError<NodeId, ClusterNode>>>,
+        Box<RaftError<TypeConfig, ClientWriteError<TypeConfig>>>,
     > {
         self.raft
             .add_learner(id, node, blocking)
@@ -1423,8 +1465,12 @@ where
     pub async fn append_entries(
         &self,
         rpc: AppendEntriesRequest<TypeConfig>,
-    ) -> StdResult<AppendEntriesResponse<NodeId>, Box<RaftError<NodeId>>> {
-        self.raft.append_entries(rpc).await.map_err(Box::new)
+    ) -> StdResult<AppendEntriesResponse<TypeConfig>, Box<RaftError<TypeConfig>>> {
+        self.raft
+            .append_entries(rpc)
+            .await
+            .map(AppendEntriesResponse::from)
+            .map_err(Box::new)
     }
 
     /// Insert a value into the distributed cache
@@ -1483,7 +1529,7 @@ where
         rx.changed().await.unwrap();
 
         let node_ids = rx
-            .borrow()
+            .borrow_watched()
             .membership_config
             .nodes()
             .map(|(nid, _)| *nid)
@@ -1525,7 +1571,7 @@ where
     fn node_for_id(&self, node_id: NodeId) -> Result<ClusterNode> {
         self.raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .nodes()
             .find(|(id, _node)| **id == node_id)
@@ -1538,22 +1584,24 @@ where
     pub fn metrics(&self) -> Metrics {
         Metrics {
             id: self.id,
-            raft: self.raft.metrics().borrow().clone(),
+            raft: self.raft.metrics().borrow_watched().clone(),
         }
     }
 
     pub async fn install_snapshot(
         &self,
         req: InstallSnapshotRequest<TypeConfig>,
-    ) -> StdResult<InstallSnapshotResponse<NodeId>, Box<RaftError<NodeId, InstallSnapshotError>>>
-    {
+    ) -> StdResult<
+        InstallSnapshotResponse<TypeConfig>,
+        Box<RaftError<TypeConfig, InstallSnapshotError>>,
+    > {
         self.raft.install_snapshot(req).await.map_err(Box::new)
     }
 
     pub async fn vote(
         &self,
-        rpc: VoteRequest<NodeId>,
-    ) -> StdResult<VoteResponse<NodeId>, Box<RaftError<NodeId>>> {
+        rpc: VoteRequest<TypeConfig>,
+    ) -> StdResult<VoteResponse<TypeConfig>, Box<RaftError<TypeConfig>>> {
         self.raft.vote(rpc).await.map_err(Box::new)
     }
 
@@ -1571,18 +1619,24 @@ where
         let mut rx = self.raft.server_metrics();
         debug!(
             "Raft uninitialized: leader is {:?}",
-            rx.borrow().current_leader
+            rx.borrow_watched().current_leader
         );
 
         self.raft.initialize(nodes).await.context(RaftInitSnafu)?;
 
-        debug!("Waiting on a server metrics change notification.");
+        debug!("Waiting on a server metrics change notification...");
         loop {
             rx.changed().await.unwrap();
             if rx.borrow_and_update().current_leader.is_some() {
                 break;
             }
         }
+
+        debug!("and for linearizability...");
+        self.raft
+            .ensure_linearizable(ReadPolicy::ReadIndex)
+            .await
+            .context(RaftReadSnafu)?;
 
         // Now that the underlying Raft has been initialized, we initialize the shared state,
         // itself:

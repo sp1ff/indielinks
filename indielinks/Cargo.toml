@@ -51,7 +51,8 @@ nonempty-collections = { workspace = true, features = ["serde"] }
 nonzero = { workspace = true }
 # We can't upgrade to 0.5+ until scylla does...
 num-bigint = { version = "~0.4", features = ["serde"] }
-openraft = { workspace = true, features = ["serde", "storage-v2"] }
+openraft = { workspace = true, features = ["serde"] }
+openraft-legacy = { workspace = true, features = ["serde"] }
 opentelemetry = { workspace = true, features = ["metrics"] }
 opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"] }
 opentelemetry-prometheus-text-exporter = "0.4.0"

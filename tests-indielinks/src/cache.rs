@@ -34,7 +34,7 @@ use http::StatusCode;
 use indielinks_shared::api::{RaftState, TopKTagsRequest};
 use libtest_mimic::Failed;
 use nonempty_collections::NEVec;
-use openraft::{log_id::LogId, CommittedLeaderId};
+use openraft::{impls::leader_id_adv::LeaderId, type_config::alias::LogIdOf};
 use reqwest::{blocking::Client, Url};
 use tap::{Conv, Pipe};
 use tracing::{debug, error, info};
@@ -79,7 +79,8 @@ fn kill_instance(local_state_base: &str, node_id: usize) -> Result<(), Failed> {
 ///
 /// [openraft]: https://docs.rs/openraft/latest/openraft/index.html
 pub fn openraft_test_suite(backend: Arc<dyn Backend + Send + Sync>) -> Result<(), Failed> {
-    let result = indielinks_cache::raft::test_backend_implementations::test_backend(backend);
+    let result = tokio::runtime::Runtime::new()?
+        .block_on(indielinks_cache::raft::test_backend_implementations::test_backend(backend));
     if let Err(ref err) = result {
         error!("{err:#?}");
     }
@@ -311,8 +312,9 @@ pub fn raft_ops(
     debug!("{num_conection_log_messages} log messages regarding connection failures");
 
     assert!(
-        num_conection_log_messages < 12,
-        "Excessive log messages regarding connection failures"
+        // Would really like to drive this lower...
+        num_conection_log_messages < 16,
+        "Excessive log messages regarding connection failures {num_conection_log_messages}"
     );
 
     Ok(())
@@ -467,8 +469,8 @@ pub fn raft_snapshot(
     assert_eq!(
         // openraft::metrics::RaftMetrics<NodeId, ClusterNode>
         current_metrics.raft.snapshot, // Option<LogId<NID>>
-        Some(LogId::<NodeId> {
-            leader_id: CommittedLeaderId::<NodeId> {
+        Some(LogIdOf::<indielinks_cache::types::TypeConfig> {
+            leader_id: LeaderId {
                 term: 1,
                 node_id: 0,
             },

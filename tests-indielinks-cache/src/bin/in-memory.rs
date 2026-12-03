@@ -155,7 +155,7 @@ impl Client {
         &self,
         req: &Req,
         path: impl AsRef<str>,
-    ) -> StdResult<Rsp, Box<RPCError<NodeId, ClusterNode, Err>>>
+    ) -> StdResult<Rsp, Box<RPCError<TypeConfig, Err>>>
     where
         Req: Serialize,
         Rsp: DeserializeOwned,
@@ -167,16 +167,18 @@ impl Client {
             // If the error is a connection error, we return `Unreachable` so that connection isn't
             // retried immediately:
             if e.is_connect() {
-                return indielinks_cache::network::RPCError::Unreachable(Unreachable::new(&e));
+                return indielinks_cache::network::RPCError::Unreachable(
+                    Unreachable::<TypeConfig>::new(&e),
+                );
             }
-            indielinks_cache::network::RPCError::Network(NetworkError::new(&e))
+            indielinks_cache::network::RPCError::Network(NetworkError::<TypeConfig>::new(&e))
         })?;
 
         resp.json::<StdResult<Rsp, Err>>()
             .await
             .map_err(|e| {
                 Box::new(indielinks_cache::network::RPCError::Network(
-                    NetworkError::new(&e),
+                    NetworkError::<TypeConfig>::new(&e),
                 ))
             })?
             .map_err(|e| {
@@ -223,8 +225,8 @@ impl indielinks_cache::network::Client for Client {
         req: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> StdResult<
-        AppendEntriesResponse<NodeId>,
-        Box<RPCError<NodeId, ClusterNode, RaftError<NodeId>>>,
+        AppendEntriesResponse<TypeConfig>,
+        Box<RPCError<TypeConfig, RaftError<TypeConfig>>>,
     > {
         self.send_raft_rpc(&req, "raft/append").await
     }
@@ -234,18 +236,17 @@ impl indielinks_cache::network::Client for Client {
         req: InstallSnapshotRequest<TypeConfig>,
         _option: RPCOption,
     ) -> StdResult<
-        InstallSnapshotResponse<NodeId>,
-        Box<RPCError<NodeId, ClusterNode, RaftError<NodeId, InstallSnapshotError>>>,
+        InstallSnapshotResponse<TypeConfig>,
+        Box<RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>>,
     > {
         self.send_raft_rpc(&req, "raft/install").await
     }
     /// Request a leadership vote from the target node
     async fn vote(
         &mut self,
-        req: VoteRequest<NodeId>,
+        req: VoteRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> StdResult<VoteResponse<NodeId>, Box<RPCError<NodeId, ClusterNode, RaftError<NodeId>>>>
-    {
+    ) -> StdResult<VoteResponse<TypeConfig>, Box<RPCError<TypeConfig, RaftError<TypeConfig>>>> {
         self.send_raft_rpc(&req, "raft/vote").await
     }
     /// Ask the target node to insert a key/value pair into it's LRU cache
@@ -313,7 +314,7 @@ async fn raft_install(
 
 async fn raft_vote(
     State(state): State<AppState>,
-    Json(req): Json<VoteRequest<NodeId>>,
+    Json(req): Json<VoteRequest<TypeConfig>>,
 ) -> axum::response::Response {
     // Serialize the entire `Result`
     Json(state.node.write().await.vote(req).await).into_response()

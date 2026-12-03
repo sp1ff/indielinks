@@ -28,7 +28,7 @@ libtest-mimic = { workspace = true }
 nonempty-collections = { workspace = true, features = ["serde"] }
 nonzero = { workspace = true }
 once_cell = "1.21.3"
-openraft = { workspace = true, features = ["serde", "storage-v2"] }
+openraft = { workspace = true, features = ["serde"] }
 picky = { workspace = true }
 rand = { workspace = true, features = ["std_rng"] }
 reqwest = { workspace = true, features = ["blocking", "cookies", "json"] }

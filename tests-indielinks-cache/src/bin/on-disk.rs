@@ -43,9 +43,9 @@ use axum::{
 use bpaf::{Parser, construct};
 use http::StatusCode;
 use openraft::{
-    AnyError, Entry, ErrorSubject, ErrorVerb, LogId, LogState, RaftLogId, Snapshot, SnapshotMeta,
-    StorageError, StorageIOError, Vote,
+    AnyError, ErrorSubject, ErrorVerb, LogState, StorageError,
     error::{NetworkError, RemoteError, Unreachable},
+    type_config::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{from_value, to_value};
@@ -182,7 +182,7 @@ impl Client {
         &self,
         req: &Req,
         path: impl AsRef<str>,
-    ) -> StdResult<Rsp, Box<RPCError<NodeId, ClusterNode, Err>>>
+    ) -> StdResult<Rsp, Box<RPCError<TypeConfig, Err>>>
     where
         Req: Serialize,
         Rsp: DeserializeOwned,
@@ -194,15 +194,19 @@ impl Client {
             // If the error is a connection error, we return `Unreachable` so that connection isn't
             // retried immediately:
             Box::new(if e.is_connect() {
-                network::RPCError::Unreachable(Unreachable::new(&e))
+                network::RPCError::Unreachable(Unreachable::<TypeConfig>::new(&e))
             } else {
-                network::RPCError::Network(NetworkError::new(&e))
+                network::RPCError::Network(NetworkError::<TypeConfig>::new(&e))
             })
         })?;
 
         resp.json::<StdResult<Rsp, Err>>()
             .await
-            .map_err(|e| Box::new(network::RPCError::Network(NetworkError::new(&e))))?
+            .map_err(|e| {
+                Box::new(network::RPCError::Network(NetworkError::<TypeConfig>::new(
+                    &e,
+                )))
+            })?
             .map_err(|e| Box::new(network::RPCError::RemoteError(RemoteError::new(self.id, e))))
     }
     pub async fn send_cache_rpc<Req, Rsp>(
@@ -243,8 +247,8 @@ impl network::Client for Client {
         req: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> StdResult<
-        AppendEntriesResponse<NodeId>,
-        Box<RPCError<NodeId, ClusterNode, RaftError<NodeId>>>,
+        AppendEntriesResponse<TypeConfig>,
+        Box<RPCError<TypeConfig, RaftError<TypeConfig>>>,
     > {
         self.send_raft_rpc(&req, "raft/append").await
     }
@@ -254,18 +258,17 @@ impl network::Client for Client {
         req: InstallSnapshotRequest<TypeConfig>,
         _option: RPCOption,
     ) -> StdResult<
-        InstallSnapshotResponse<NodeId>,
-        Box<RPCError<NodeId, ClusterNode, RaftError<NodeId, InstallSnapshotError>>>,
+        InstallSnapshotResponse<TypeConfig>,
+        Box<RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>>,
     > {
         self.send_raft_rpc(&req, "raft/install").await
     }
     /// Request a leadership vote from the target node
     async fn vote(
         &mut self,
-        req: VoteRequest<NodeId>,
+        req: VoteRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> StdResult<VoteResponse<NodeId>, Box<RPCError<NodeId, ClusterNode, RaftError<NodeId>>>>
-    {
+    ) -> StdResult<VoteResponse<TypeConfig>, Box<RPCError<TypeConfig, RaftError<TypeConfig>>>> {
         self.send_raft_rpc(&req, "raft/vote").await
     }
     /// Ask the target node to insert a key/value pair into it's LRU cache
@@ -357,13 +360,18 @@ impl Backend {
     /// [RaftLogReader]: openraft::storage::RaftLogReader
     /// [RaftLogStorage]: openraft::storage::RaftLogStorage
     fn to_err(
-        subject: ErrorSubject<NodeId>,
+        subject: ErrorSubject<TypeConfig>,
         verb: ErrorVerb,
         err: impl Into<AnyError>,
-    ) -> StorageError<NodeId> {
-        StorageError::<NodeId>::IO {
-            source: StorageIOError::<NodeId>::new(subject, verb, err),
-        }
+    ) -> StorageError<TypeConfig> {
+        let error = err.into();
+        StorageError::<TypeConfig>::new(
+            subject,
+            verb,
+            <openraft::impls::BoxedErrorSource as openraft::errors::ErrorSource>::from_error(
+                &error,
+            ),
+        )
     }
     /// Produce a sorted collection of log entry file names
     fn log_entries<P: AsRef<Path>>(p: P) -> StdResult<BTreeSet<PathBuf>, std::io::Error> {
@@ -396,11 +404,13 @@ impl Backend {
     }
     // `StorageError` is outside my control, and `NodeId` is just a u64, so... 🤷
     #[allow(clippy::result_large_err)]
-    fn read_entry<P: AsRef<Path>>(path: P) -> StdResult<Entry<TypeConfig>, StorageError<NodeId>> {
+    fn read_entry<P: AsRef<Path>>(
+        path: P,
+    ) -> StdResult<EntryOf<TypeConfig>, StorageError<TypeConfig>> {
         let file = File::open(path)
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Read, &err))?;
-        serde_json::from_reader::<File, Entry<TypeConfig>>(file)
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Read, &err))
+            .map_err(|err| Self::to_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Read, &err))?;
+        serde_json::from_reader::<File, EntryOf<TypeConfig>>(file)
+            .map_err(|err| Self::to_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Read, &err))
     }
 }
 
@@ -410,7 +420,7 @@ impl CacheBackend for Backend {
     async fn append(
         &self,
         entries: &mut dyn LogEntryIterator,
-    ) -> StdResult<(), StorageError<NodeId>> {
+    ) -> StdResult<(), StorageError<TypeConfig>> {
         let store = self.store.lock().expect("Poisoned mutex");
         entries
             .into_iter()
@@ -420,53 +430,55 @@ impl CacheBackend for Backend {
                 assert!(entry.log_id.index < 100000);
                 std::fs::File::create(store.join(format!("{:05}", entry.log_id.index)))
                     .map_err(|err| {
-                        Self::to_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Write, &err)
+                        Self::to_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Write, &err)
                     })
                     .and_then(|file| {
                         serde_json::to_writer(file, &entry).map_err(|err| {
-                            Self::to_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Write, &err)
+                            Self::to_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Write, &err)
                         })
                     })
             })
-            .collect::<StdResult<Vec<()>, StorageError<NodeId>>>()?;
+            .collect::<StdResult<Vec<()>, StorageError<TypeConfig>>>()?;
         Ok(())
     }
 
-    async fn drop_all_rows(&self) -> StdResult<(), StorageError<NodeId>> {
+    async fn drop_all_rows(&self) -> StdResult<(), StorageError<TypeConfig>> {
         read_dir(self.store.lock().expect("Poisoned mutex").as_path())
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Store, ErrorVerb::Read, &err))?
+            .map_err(|err| Self::to_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &err))?
             .collect::<StdResult<Vec<DirEntry>, _>>()
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Store, ErrorVerb::Read, &err))?
+            .map_err(|err| Self::to_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &err))?
             .into_iter()
             .map(|dirent| remove_file(dirent.path()))
             .collect::<StdResult<Vec<_>, _>>()
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Store, ErrorVerb::Delete, &err))
+            .map_err(|err| Self::to_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Delete, &err))
             .map(|_| ())
     }
 
     #[allow(clippy::result_large_err)]
-    async fn get_log_state(&self) -> StdResult<LogState<TypeConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&self) -> StdResult<LogState<TypeConfig>, StorageError<TypeConfig>> {
         let store = self.store.lock().expect("Poisoned mutex");
 
         let last_purged_log_id = match std::fs::File::open(store.join("last-purged")) {
-            Ok(file) => serde_json::from_reader::<std::fs::File, LogId<NodeId>>(file)
+            Ok(file) => serde_json::from_reader::<std::fs::File, LogIdOf<TypeConfig>>(file)
                 .map(Some)
-                .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Read, &err)),
+                .map_err(|err| {
+                    Self::to_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Read, &err)
+                }),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(Self::to_err(
-                ErrorSubject::<NodeId>::Vote,
+                ErrorSubject::<TypeConfig>::Vote,
                 ErrorVerb::Read,
                 &err,
             )),
         }?;
 
         let last_log_id = Self::log_entries(&*store)
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Read, &err))?
+            .map_err(|err| Self::to_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Read, &err))?
             .iter()
             .next_back()
             .map(|path| Self::read_entry(store.join(path)))
             .transpose()?
-            .map(|entry| *entry.get_log_id())
+            .map(|entry| entry.log_id)
             .or(last_purged_log_id);
 
         debug!("get_log_state: {:?}, {:?}", last_purged_log_id, last_log_id);
@@ -484,46 +496,48 @@ impl CacheBackend for Backend {
     ///
     /// [docs]: https://docs.rs/openraft/latest/openraft/storage/trait.RaftLogStorage.html#tymethod.purge
     #[allow(clippy::result_large_err)]
-    async fn purge(&self, log_id: LogId<NodeId>) -> StdResult<(), StorageError<NodeId>> {
+    async fn purge(&self, log_id: LogIdOf<TypeConfig>) -> StdResult<(), StorageError<TypeConfig>> {
         info!("purge: {log_id:?}");
         let store = self.store.lock().expect("Poisoned mutex");
 
-        let file = std::fs::File::create(store.join("last-purged"))
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Write, &err))?;
-        serde_json::to_writer(file, &log_id)
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Write, &err))?;
+        let file = std::fs::File::create(store.join("last-purged")).map_err(|err| {
+            Self::to_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Write, &err)
+        })?;
+        serde_json::to_writer(file, &log_id).map_err(|err| {
+            Self::to_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Write, &err)
+        })?;
 
         let log_id = PathBuf::from(format!("{:05}", log_id.index));
         Self::log_entries(&*store)
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Delete, &err))?
+            .map_err(|err| Self::to_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Delete, &err))?
             .into_iter()
             .filter(|pth| *pth <= log_id)
             .map(|pth| {
                 std::fs::remove_file(store.join(&pth)).map_err(|err| {
-                    Self::to_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Delete, &err)
+                    Self::to_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Delete, &err)
                 })
             })
-            .collect::<StdResult<Vec<()>, StorageError<NodeId>>>()
+            .collect::<StdResult<Vec<()>, StorageError<TypeConfig>>>()
             .map(|_| ())
     }
 
     /// Read a [Snapshot] to storage, if it exists
     ///
     /// [Snapshot]: openraft::storage::Snapshot
-    async fn read_snapshot(&self) -> StdResult<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
+    async fn read_snapshot(
+        &self,
+    ) -> StdResult<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>, StorageError<TypeConfig>> {
         let store = self.store.lock().expect("Poisoned mutex");
 
         let meta = match std::fs::File::open(store.join("sm")) {
-            Ok(file) => {
-                serde_json::from_reader::<std::fs::File, SnapshotMeta<NodeId, ClusterNode>>(file)
-                    .map_err(|err| {
-                        Self::to_err(
-                            ErrorSubject::<NodeId>::Snapshot(None),
-                            ErrorVerb::Read,
-                            &err,
-                        )
-                    })?
-            }
+            Ok(file) => serde_json::from_reader::<std::fs::File, SnapshotMetaOf<TypeConfig>>(file)
+                .map_err(|err| {
+                    Self::to_err(
+                        ErrorSubject::<TypeConfig>::Snapshot(None),
+                        ErrorVerb::Read,
+                        &err,
+                    )
+                })?,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 debug!("Request for non-existent snapshot-- returning Ok(None)");
                 return Ok(None);
@@ -531,7 +545,7 @@ impl CacheBackend for Backend {
             Err(err) => {
                 debug!("Error while requesting snapshot: {err:#?}");
                 return Err(Self::to_err(
-                    ErrorSubject::<NodeId>::Snapshot(None),
+                    ErrorSubject::<TypeConfig>::Snapshot(None),
                     ErrorVerb::Read,
                     &err,
                 ));
@@ -540,50 +554,69 @@ impl CacheBackend for Backend {
 
         let data = std::fs::read(store.join("sd")).map_err(|err| {
             Self::to_err(
-                ErrorSubject::<NodeId>::Snapshot(None),
+                ErrorSubject::<TypeConfig>::Snapshot(None),
                 ErrorVerb::Read,
                 &err,
             )
         })?;
 
-        Ok(Some(Snapshot {
+        Ok(Some(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
             meta,
-            snapshot: Box::new(Cursor::new(data)),
+            snapshot: Cursor::new(data),
         }))
     }
 
-    async fn read_vote(&self) -> StdResult<Option<Vote<NodeId>>, StorageError<NodeId>> {
+    async fn read_vote(&self) -> StdResult<Option<VoteOf<TypeConfig>>, StorageError<TypeConfig>> {
         let store = self.store.lock().expect("Poisoned mutex");
         match std::fs::File::open(store.join("v")) {
-            Ok(file) => serde_json::from_reader::<std::fs::File, Vote<NodeId>>(file)
+            Ok(file) => serde_json::from_reader::<std::fs::File, VoteOf<TypeConfig>>(file)
                 .map(Some)
-                .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Read, &err)),
+                .map_err(|err| {
+                    Self::to_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Read, &err)
+                }),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(Self::to_err(
-                ErrorSubject::<NodeId>::Vote,
+                ErrorSubject::<TypeConfig>::Vote,
                 ErrorVerb::Read,
                 &err,
             )),
         }
     }
 
-    /// Save a [Snapshot] to storage
+    async fn read_committed(
+        &self,
+    ) -> StdResult<Option<LogIdOf<TypeConfig>>, StorageError<TypeConfig>> {
+        let store = self.store.lock().expect("Poisoned mutex");
+        match File::open(store.join("committed")) {
+            Ok(file) => serde_json::from_reader(file).map_err(|error| {
+                Self::to_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &error)
+            }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Self::to_err(
+                ErrorSubject::<TypeConfig>::Store,
+                ErrorVerb::Read,
+                &error,
+            )),
+        }
+    }
+
+    /// Save an [openraft::storage::Snapshot] to storage
     async fn save_snapshot(
         &self,
-        meta: &SnapshotMeta<NodeId, ClusterNode>,
+        meta: &SnapshotMetaOf<TypeConfig>,
         snapshot_bytes: &[u8],
-    ) -> StdResult<(), StorageError<NodeId>> {
+    ) -> StdResult<(), StorageError<TypeConfig>> {
         let store = self.store.lock().expect("Poisoned mutex");
         let file = std::fs::File::create(store.join("sm")).map_err(|err| {
             Self::to_err(
-                ErrorSubject::<NodeId>::Snapshot(None),
+                ErrorSubject::<TypeConfig>::Snapshot(None),
                 ErrorVerb::Write,
                 &err,
             )
         })?;
         serde_json::to_writer(file, meta).map_err(|err| {
             Self::to_err(
-                ErrorSubject::<NodeId>::Snapshot(None),
+                ErrorSubject::<TypeConfig>::Snapshot(None),
                 ErrorVerb::Write,
                 &err,
             )
@@ -591,41 +624,67 @@ impl CacheBackend for Backend {
 
         std::fs::write(store.join("sd"), snapshot_bytes).map_err(|err| {
             Self::to_err(
-                ErrorSubject::<NodeId>::Snapshot(None),
+                ErrorSubject::<TypeConfig>::Snapshot(None),
                 ErrorVerb::Write,
                 &err,
             )
         })
     }
 
-    async fn save_vote(&self, vote: &Vote<NodeId>) -> StdResult<(), StorageError<NodeId>> {
+    async fn save_vote(
+        &self,
+        vote: &VoteOf<TypeConfig>,
+    ) -> StdResult<(), StorageError<TypeConfig>> {
         let store = self.store.lock().expect("Poisoned mutex");
-        let file = std::fs::File::create(store.join("v"))
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Write, &err))?;
+        let file = std::fs::File::create(store.join("v")).map_err(|err| {
+            Self::to_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Write, &err)
+        })?;
         serde_json::to_writer(file, vote)
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Write, &err))
+            .map_err(|err| Self::to_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Write, &err))
     }
 
-    /// Remove log entry `log_id` and later (inclusive)
+    async fn save_committed(
+        &self,
+        committed: Option<LogIdOf<TypeConfig>>,
+    ) -> StdResult<(), StorageError<TypeConfig>> {
+        let store = self.store.lock().expect("Poisoned mutex");
+        File::create(store.join("committed"))
+            .map_err(|error| {
+                Self::to_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Write, &error)
+            })
+            .and_then(|file| {
+                serde_json::to_writer(file, &committed).map_err(|error| {
+                    Self::to_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Write, &error)
+                })
+            })
+    }
+
+    /// Remove log entries after `last_log_id`, retaining it. `None` removes every log.
     ///
     /// The trait [docs] indicate that this operation must "not leave a *hole* in the logs", but I don't
     /// see how that could occur.
     ///
     /// [docs]: https://docs.rs/openraft/latest/openraft/storage/trait.RaftLogStorage.html#tymethod.truncate
     #[allow(clippy::result_large_err)]
-    async fn truncate(&self, log_id: LogId<NodeId>) -> StdResult<(), StorageError<NodeId>> {
+    async fn truncate_after(
+        &self,
+        last_log_id: Option<LogIdOf<TypeConfig>>,
+    ) -> StdResult<(), StorageError<TypeConfig>> {
         let store = self.store.lock().expect("Poisoned mutex");
-        let log_id = PathBuf::from(format!("{:05}", log_id.index));
+        let first_removed = PathBuf::from(format!(
+            "{:05}",
+            last_log_id.map(|log_id| log_id.index + 1).unwrap_or(0)
+        ));
         Self::log_entries(&*store)
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Delete, &err))?
+            .map_err(|err| Self::to_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Delete, &err))?
             .into_iter()
-            .filter(|pth| *pth >= log_id)
+            .filter(|path| *path >= first_removed)
             .map(|pth| {
                 std::fs::remove_file(store.join(pth)).map_err(|err| {
-                    Self::to_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Delete, &err)
+                    Self::to_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Delete, &err)
                 })
             })
-            .collect::<StdResult<Vec<()>, StorageError<NodeId>>>()
+            .collect::<StdResult<Vec<()>, StorageError<TypeConfig>>>()
             .map(|_| ())
     }
 
@@ -633,12 +692,12 @@ impl CacheBackend for Backend {
         &self,
         lower_bound: Bound<&u64>,
         upper_bound: Bound<&u64>,
-    ) -> StdResult<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+    ) -> StdResult<Vec<EntryOf<TypeConfig>>, StorageError<TypeConfig>> {
         let range = (lower_bound, upper_bound);
         let store = self.store.lock().expect("Poisoned mutex");
 
         Self::log_entries(&*store)
-            .map_err(|err| Self::to_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Read, &err))?
+            .map_err(|err| Self::to_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Read, &err))?
             .iter()
             .filter_map(|path| {
                 if <(Bound<&u64>, Bound<&u64>) as RangeBounds<u64>>::contains(
@@ -650,7 +709,7 @@ impl CacheBackend for Backend {
                     None
                 }
             })
-            .collect::<StdResult<Vec<Entry<TypeConfig>>, StorageError<NodeId>>>()
+            .collect::<StdResult<Vec<EntryOf<TypeConfig>>, StorageError<TypeConfig>>>()
     }
 }
 
@@ -660,15 +719,16 @@ mod test {
 
     use indielinks_shared::known_good;
 
-    #[test_log::test]
-    fn test_log_store() {
+    #[test_log::test(tokio::test(flavor = "multi_thread"))]
+    async fn test_log_store() {
         debug!("test_log_store");
         let res = indielinks_cache::raft::test_backend_implementations::test_backend(Arc::new(
             Backend::new(known_good!(PathBuf::from_str(
                 "/tmp/indielinks-unit-test-cfd4c84a-dfc0-4837-b56b-4ab782328e18"
             )))
             .expect("The backing storage directory should be creatable under /tmp"),
-        ));
+        ))
+        .await;
         info!("test_storage :=> {res:#?}");
         assert!(res.is_ok());
     }
@@ -696,7 +756,7 @@ async fn raft_install(
 
 async fn raft_vote(
     State(state): State<AppState>,
-    Json(req): Json<VoteRequest<NodeId>>,
+    Json(req): Json<VoteRequest<TypeConfig>>,
 ) -> axum::response::Response {
     // Serialize the entire `Result`
     Json(state.node.write().await.vote(req).await).into_response()

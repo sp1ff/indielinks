@@ -12,7 +12,7 @@ http = { workspace = true }
 indielinks-cache = { workspace = true }
 indielinks-shared = { workspace = true }
 libtest-mimic = { workspace = true }
-openraft = { workspace = true, features = ["serde", "storage-v2"] }
+openraft = { workspace = true, features = ["serde"] }
 reqwest = { workspace = true, features = ["blocking", "json"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
