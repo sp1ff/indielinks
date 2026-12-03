@@ -110,6 +110,7 @@ pub enum Flavor {
     Vote = 0,
     LastPurged = 1,
     Snapshot = 2,
+    Committed = 3,
 }
 
 impl std::fmt::Display for Flavor {
@@ -121,6 +122,7 @@ impl std::fmt::Display for Flavor {
                 Flavor::Vote => "Vote",
                 Flavor::LastPurged => "LastPurged",
                 Flavor::Snapshot => "Snapshot",
+                Flavor::Committed => "Committed",
             }
         )
     }
@@ -146,6 +148,7 @@ impl<'de> Deserialize<'de> for Flavor {
             0 => Ok(Flavor::Vote),
             1 => Ok(Flavor::LastPurged),
             2 => Ok(Flavor::Snapshot),
+            3 => Ok(Flavor::Committed),
             i => Err(serde::de::Error::custom(format!(
                 "Invalid Flavor encoding {i}"
             ))),
@@ -165,6 +168,7 @@ impl<'frame, 'metadata> DeserializeValue<'frame, 'metadata> for Flavor {
             0 => Ok(Flavor::Vote),
             1 => Ok(Flavor::LastPurged),
             2 => Ok(Flavor::Snapshot),
+            3 => Ok(Flavor::Committed),
             n => Err(DeserializationError::new(FlavorDeSnafu { n }.build())),
         }
     }
@@ -330,28 +334,24 @@ impl GrpcClient {
     }
 }
 
-fn from_status<Err: std::error::Error>(
-    err: tonic::Status,
-) -> Box<RPCError<NodeId, ClusterNode, Err>> {
+fn from_status<Err: std::error::Error>(err: tonic::Status) -> Box<RPCError<TypeConfig, Err>> {
     Box::new(indielinks_cache::network::RPCError::Unreachable(
-        Unreachable::new(&err),
+        Unreachable::<TypeConfig>::new(&err),
     ))
 }
 
 fn from_interop<Err: std::error::Error + 'static>(
     err: crate::protobuf_interop::Error,
     _id: NodeId,
-) -> Box<RPCError<NodeId, ClusterNode, Err>> {
+) -> Box<RPCError<TypeConfig, Err>> {
     Box::new(indielinks_cache::network::RPCError::Unreachable(
-        Unreachable::new(&err),
+        Unreachable::<TypeConfig>::new(&err),
     ))
 }
 
-fn from_cache<Err: std::error::Error + 'static>(
-    err: Error,
-) -> Box<RPCError<NodeId, ClusterNode, Err>> {
+fn from_cache<Err: std::error::Error + 'static>(err: Error) -> Box<RPCError<TypeConfig, Err>> {
     Box::new(indielinks_cache::network::RPCError::Unreachable(
-        Unreachable::new(&err),
+        Unreachable::<TypeConfig>::new(&err),
     ))
 }
 
@@ -365,8 +365,8 @@ impl indielinks_cache::network::Client for GrpcClient {
         req: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> StdResult<
-        AppendEntriesResponse<NodeId>,
-        Box<RPCError<NodeId, ClusterNode, RaftError<NodeId>>>,
+        AppendEntriesResponse<TypeConfig>,
+        Box<RPCError<TypeConfig, RaftError<TypeConfig>>>,
     > {
         self.ensure_connected()
             .await
@@ -375,7 +375,7 @@ impl indielinks_cache::network::Client for GrpcClient {
             .await
             .map_err(from_status)?
             .into_inner()
-            .try_conv::<AppendEntriesResponse<NodeId>>()
+            .try_conv::<AppendEntriesResponse<TypeConfig>>()
             .map_err(|err| from_interop(err, self.id))
     }
 
@@ -385,8 +385,8 @@ impl indielinks_cache::network::Client for GrpcClient {
         req: InstallSnapshotRequest<TypeConfig>,
         _option: RPCOption,
     ) -> StdResult<
-        InstallSnapshotResponse<NodeId>,
-        Box<RPCError<NodeId, ClusterNode, RaftError<NodeId, InstallSnapshotError>>>,
+        InstallSnapshotResponse<TypeConfig>,
+        Box<RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>>,
     > {
         self.ensure_connected()
             .await
@@ -395,16 +395,15 @@ impl indielinks_cache::network::Client for GrpcClient {
             .await
             .map_err(from_status)?
             .into_inner()
-            .try_conv::<InstallSnapshotResponse<NodeId>>()
+            .try_conv::<InstallSnapshotResponse<TypeConfig>>()
             .map_err(|err| from_interop(err, self.id))
     }
     /// Request a leadership vote from the target node
     async fn vote(
         &mut self,
-        req: VoteRequest<NodeId>,
+        req: VoteRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> StdResult<VoteResponse<NodeId>, Box<RPCError<NodeId, ClusterNode, RaftError<NodeId>>>>
-    {
+    ) -> StdResult<VoteResponse<TypeConfig>, Box<RPCError<TypeConfig, RaftError<TypeConfig>>>> {
         self.ensure_connected()
             .await
             .map_err(from_cache)?
@@ -412,7 +411,7 @@ impl indielinks_cache::network::Client for GrpcClient {
             .await
             .map_err(from_status)?
             .into_inner()
-            .try_conv::<VoteResponse<NodeId>>()
+            .try_conv::<VoteResponse<TypeConfig>>()
             .map_err(|err| from_interop(err, self.id))
     }
     /// Ask the target node to insert a key/value pair into it's LRU cache

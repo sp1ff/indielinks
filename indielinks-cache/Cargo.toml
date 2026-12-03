@@ -14,18 +14,20 @@ lru = { workspace = true }
 non-zero = "0.2.0"
 nonempty-collections = { workspace = true, features = ["serde"] }
 nonzero = { workspace = true }
-openraft = { workspace = true, features = ["serde", "storage-v2"] }
+openraft = { workspace = true, features = ["serde"] }
+openraft-legacy = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 snafu = { workspace = true, features = ["backtrace"] }
 tap = { workspace = true }
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 tracing = { workspace = true }
 typenum = { workspace = true }
-uuid = { workspace = true, features = ["v4"] }
 xxhash-rust = { version = "0.8.15", features = ["xxh64"] }
 
 [dev-dependencies]
+openraft-09 = { package = "openraft", version = "=0.9.26", features = ["serde", "storage-v2"] }
+rmp-serde = { workspace = true }
 test-log = { workspace = true, features = ["trace"] }
 
 [package.metadata.cargo-shear]

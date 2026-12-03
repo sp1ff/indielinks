@@ -32,7 +32,7 @@ use indielinks_shared::fin::Fin;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Cursor,
+    fmt,
     net::{SocketAddr, SocketAddrV4},
     num::NonZero,
     str::FromStr,
@@ -79,6 +79,12 @@ pub enum Request {
     SetSlots {
         slots: Vec<(SlotIndex, Option<NodeId>)>,
     },
+}
+
+impl fmt::Display for Request {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{self:?}")
+    }
 }
 
 /// Response type for the application of [Request]s

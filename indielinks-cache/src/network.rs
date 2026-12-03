@@ -20,22 +20,21 @@
 //! cluster nodes need to exchange, but the *application* will need to provide an implementation
 //! of the network transport.
 
+use std::{error::Error as StdError, io::Cursor, iter, time::Duration};
+
 use async_trait::async_trait;
-use openraft::{RaftNetwork, RaftNetworkFactory};
+pub use openraft::{
+    error::{RPCError, RaftError},
+    network::{Backoff, RPCOption, RaftNetworkFactory},
+    raft::{AppendEntriesRequest, VoteRequest, VoteResponse},
+};
+pub use openraft_legacy::network_v1::{
+    Adapter, AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest,
+    InstallSnapshotResponse, RaftNetwork,
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::types::{CacheId, ClusterNode, NodeId, TypeConfig};
-
-pub use openraft::{
-    error::{InstallSnapshotError, RPCError, RaftError},
-    network::RPCOption,
-    raft::{
-        AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
-        InstallSnapshotResponse, VoteRequest, VoteResponse,
-    },
-};
-
-use std::error::Error as StdError;
 
 pub type StdResult<T, E> = std::result::Result<T, E>;
 
@@ -67,8 +66,8 @@ pub trait Client {
         req: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> StdResult<
-        AppendEntriesResponse<NodeId>,
-        Box<RPCError<NodeId, ClusterNode, RaftError<NodeId>>>,
+        AppendEntriesResponse<TypeConfig>,
+        Box<RPCError<TypeConfig, RaftError<TypeConfig>>>,
     >;
     /// Install a state snapshot on the target node
     async fn install_snapshot(
@@ -76,15 +75,15 @@ pub trait Client {
         req: InstallSnapshotRequest<TypeConfig>,
         option: RPCOption,
     ) -> StdResult<
-        InstallSnapshotResponse<NodeId>,
-        Box<RPCError<NodeId, ClusterNode, RaftError<NodeId, InstallSnapshotError>>>,
+        InstallSnapshotResponse<TypeConfig>,
+        Box<RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>>,
     >;
     /// Request a leadership vote from the target node
     async fn vote(
         &mut self,
-        req: VoteRequest<NodeId>,
+        req: VoteRequest<TypeConfig>,
         option: RPCOption,
-    ) -> StdResult<VoteResponse<NodeId>, Box<RPCError<NodeId, ClusterNode, RaftError<NodeId>>>>;
+    ) -> StdResult<VoteResponse<TypeConfig>, Box<RPCError<TypeConfig, RaftError<TypeConfig>>>>;
     /// Ask the target node to insert a key/value pair into it's LRU cache
     async fn cache_insert<K: Serialize + Sync, V: Serialize + Sync>(
         &mut self,
@@ -128,7 +127,7 @@ impl<C: Client + Send + Sync + 'static> RaftNetwork<TypeConfig> for Connection<C
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
-    ) -> StdResult<AppendEntriesResponse<NodeId>, RPCError<NodeId, ClusterNode, RaftError<NodeId>>>
+    ) -> StdResult<AppendEntriesResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>>
     {
         self.inner.append_entries(rpc, option).await.map_err(|b| *b)
     }
@@ -138,8 +137,8 @@ impl<C: Client + Send + Sync + 'static> RaftNetwork<TypeConfig> for Connection<C
         rpc: InstallSnapshotRequest<TypeConfig>,
         option: RPCOption,
     ) -> StdResult<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, ClusterNode, RaftError<NodeId, InstallSnapshotError>>,
+        InstallSnapshotResponse<TypeConfig>,
+        RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>,
     > {
         self.inner
             .install_snapshot(rpc, option)
@@ -149,10 +148,25 @@ impl<C: Client + Send + Sync + 'static> RaftNetwork<TypeConfig> for Connection<C
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<NodeId>,
+        rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
-    ) -> StdResult<VoteResponse<NodeId>, RPCError<NodeId, ClusterNode, RaftError<NodeId>>> {
+    ) -> StdResult<VoteResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>> {
         self.inner.vote(rpc, option).await.map_err(|b| *b)
+    }
+
+    /// Determine retry timing when a peer becomes unavailable
+    // By default, `openraft` gets awfully chatty in this eventuality. This is a crude fix: an
+    // exponential backoff with fixed parameters. When I migrate to implementing `RaftNetworkV2`,
+    // I'll make this properly configurable.
+    fn backoff(&self) -> Backoff {
+        // Use a small first backoff, in case the failure really is transitory...
+        const INITIAL: Duration = Duration::from_millis(100);
+        // and cap it at some sane number so we don't eventually wait years:
+        const MAXIMUM: Duration = Duration::from_secs(30);
+        Backoff::new(iter::successors(Some(INITIAL), |delay| {
+            // but backoff quickly.
+            Some(delay.saturating_mul(5).min(MAXIMUM))
+        }))
     }
 }
 
@@ -173,12 +187,12 @@ where
     F: ClientFactory + Send + Sync + 'static,
     F::CacheClient: Send + Sync,
 {
-    type Network = Connection<F::CacheClient>;
+    type Network = Adapter<TypeConfig, Connection<F::CacheClient>, Cursor<Vec<u8>>>;
 
     async fn new_client(&mut self, target: NodeId, node: &ClusterNode) -> Self::Network {
-        Connection {
+        Adapter::new(Connection {
             inner: self.inner.new_client(target, node).await,
-        }
+        })
     }
 }
 
@@ -187,20 +201,11 @@ pub mod null_client {
 
     use std::convert::Infallible;
 
-    use async_trait::async_trait;
-    use openraft::{
-        error::{InstallSnapshotError, RPCError, RaftError},
-        network::RPCOption,
-        raft::{
-            AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
-            InstallSnapshotResponse, VoteRequest, VoteResponse,
-        },
-    };
-
     use crate::{
         network::Client,
         types::{ClusterNode, NodeId, TypeConfig},
     };
+    use async_trait::async_trait;
 
     use super::*;
 
@@ -220,8 +225,8 @@ pub mod null_client {
             _req: AppendEntriesRequest<TypeConfig>,
             _option: RPCOption,
         ) -> StdResult<
-            AppendEntriesResponse<NodeId>,
-            Box<RPCError<NodeId, ClusterNode, RaftError<NodeId>>>,
+            AppendEntriesResponse<TypeConfig>,
+            Box<RPCError<TypeConfig, RaftError<TypeConfig>>>,
         > {
             unimplemented!()
         }
@@ -231,17 +236,17 @@ pub mod null_client {
             _req: InstallSnapshotRequest<TypeConfig>,
             _option: RPCOption,
         ) -> StdResult<
-            InstallSnapshotResponse<NodeId>,
-            Box<RPCError<NodeId, ClusterNode, RaftError<NodeId, InstallSnapshotError>>>,
+            InstallSnapshotResponse<TypeConfig>,
+            Box<RPCError<TypeConfig, RaftError<TypeConfig, InstallSnapshotError>>>,
         > {
             unimplemented!()
         }
         /// Request a leadership vote from the target node
         async fn vote(
             &mut self,
-            _req: VoteRequest<NodeId>,
+            _req: VoteRequest<TypeConfig>,
             _option: RPCOption,
-        ) -> StdResult<VoteResponse<NodeId>, Box<RPCError<NodeId, ClusterNode, RaftError<NodeId>>>>
+        ) -> StdResult<VoteResponse<TypeConfig>, Box<RPCError<TypeConfig, RaftError<TypeConfig>>>>
         {
             unimplemented!()
         }

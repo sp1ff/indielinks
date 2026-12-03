@@ -53,18 +53,22 @@
 //!
 //! As the name implies, [RaftLogStorage] is mostly concerned with persistence. In our case, we'll
 //! leverage the backend for this, defining our own trait listing the methods we'll need, and
-//! demanding an implementation from our caller. [RaftStateMachine] is concerned with updating the
-//! state in response to received log messages, as well snapshot handling.
+//! demanding an implementation from our caller. The backend persists the accepted vote, log,
+//! committed log identifier, and current snapshot. OpenRaft uses the committed log identifier and
+//! snapshot to reconstruct the state machine at startup. [RaftStateMachine] is concerned with
+//! updating the state in response to received log messages, as well as snapshot handling.
 //!
 //! Finally, [openraft] is in the same boat we're in: we need to exchange messages with other
 //! members of the cluster, but we'd prefer not to open sockets & choose transport mechanisms in the
-//! library. [openraft] handles this by defining the [RaftNetwork] trait with a method per message
-//! to be exchanged. On the _receiving_ side, [openraft] says... very little. You pretty-much have
-//! to look at the samples to realize that you need to setup a server that is compatible with your
-//! [RaftNetwork] implementation, and invoke certain methods on the [Raft] struct you're
-//! maintaining in the server's handlers.
+//! library. [openraft] handles this by defining a network trait with a method per message to be
+//! exchanged. This crate retains OpenRaft's version-one, chunked snapshot protocol through
+//! [openraft-legacy]'s [RaftNetwork] adapter. On the _receiving_ side, OpenRaft says... very
+//! little. You pretty-much have to look at the samples to realize that you need to setup a server
+//! that is compatible with your [RaftNetwork] implementation, and invoke certain methods on the
+//! [Raft] struct you're maintaining in the server's handlers.
 //!
-//! [RaftNetwork]: https://docs.rs/openraft/latest/openraft/network/trait.RaftNetwork.html
+//! [openraft-legacy]: https://docs.rs/openraft-legacy/latest/openraft_legacy/
+//! [RaftNetwork]: https://docs.rs/openraft-legacy/latest/openraft_legacy/network_v1/trait.RaftNetwork.html
 //! [Raft]: https://docs.rs/openraft/latest/openraft/raft/struct.Raft.html
 //!
 //! I'd hoped to present a nicer abstraction to this crate's consumers, but I have to admit:

@@ -29,6 +29,7 @@ use std::{
     borrow::Borrow,
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
+    io::Cursor,
     net::SocketAddr,
     ops::{Bound, Deref},
     pin::Pin,
@@ -49,7 +50,7 @@ use futures::{
 use futures::{StreamExt, TryStreamExt};
 use indielinks_cache::{
     raft::{LogEntryIterator, StoredSnapshot, StoredSnapshotRef},
-    types::{ClusterNode, NodeId, TypeConfig},
+    types::{NodeId, TypeConfig},
 };
 use indielinks_shared::{api::CleanupTasksRequest, instance_state::InstanceStateV0};
 use indielinks_shared::{
@@ -58,8 +59,8 @@ use indielinks_shared::{
 use itertools::Itertools;
 use num_bigint::BigInt;
 use openraft::{
-    Entry, ErrorSubject, ErrorVerb, LogId, LogState, RaftLogId, Snapshot, SnapshotMeta,
-    StorageError as RaftStorageError, StorageIOError, Vote,
+    type_config::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf},
+    ErrorSubject, ErrorVerb, LogState, StorageError as RaftStorageError,
 };
 use pin_project::pin_project;
 use rmp_serde::{from_slice, to_vec};
@@ -2457,7 +2458,7 @@ impl TasksBackend for Session {
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 // In the implementation of `CacheBackend`, we need to convert a variety of `Error`s into
-// `StorageError<NodeId>`. The natural move is to implement `From<...> for StorageError<NodeId`.
+// `StorageError<TypeConfig>`. The natural move is to implement `From<...> for StorageError<NodeId`.
 // Unfortunately, this module generally defines neither the source nor the target for such a
 // conversion, meaning that Rust's orphaned trait rules preclude us from doing this.
 //
@@ -2466,16 +2467,14 @@ impl TasksBackend for Session {
 // perhaps better, if I wind-up keeping `CacheBackend` around, define it in terms of an error type
 // defined in the `cache` module.
 fn from_vec_error(
-    log_id: LogId<NodeId>,
+    log_id: LogIdOf<TypeConfig>,
     err: rmp_serde::encode::Error,
-) -> RaftStorageError<NodeId> {
-    RaftStorageError::<NodeId>::IO {
-        source: StorageIOError::<NodeId>::new(
-            ErrorSubject::<NodeId>::Apply(log_id),
-            ErrorVerb::Write,
-            &err,
-        ),
-    }
+) -> RaftStorageError<TypeConfig> {
+    to_storage_io_err(
+        ErrorSubject::<TypeConfig>::Apply(log_id),
+        ErrorVerb::Write,
+        &err,
+    )
 }
 
 #[async_trait]
@@ -2485,7 +2484,7 @@ impl CacheBackend for Session {
     async fn append(
         &self,
         entries: &mut dyn LogEntryIterator,
-    ) -> StdResult<(), RaftStorageError<NodeId>> {
+    ) -> StdResult<(), RaftStorageError<TypeConfig>> {
         // Make one pass; produce both a vector of `BatchStatement` and a vector of tuples
         let (batch, logs): (Vec<BatchStatement>, Vec<RaftLog>) = entries
             .into_iter()
@@ -2511,10 +2510,12 @@ impl CacheBackend for Session {
             .batch(&Batch::new_with_statements(BatchType::Logged, batch), logs)
             .await
             .map(|_| ())
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Write, &err))
+            .map_err(|err| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Write, &err)
+            })
     }
     /// Truncate the `raft_log` & `raft_metadata` tables
-    async fn drop_all_rows(&self) -> StdResult<(), RaftStorageError<NodeId>> {
+    async fn drop_all_rows(&self) -> StdResult<(), RaftStorageError<TypeConfig>> {
         self.session
             .execute_unpaged(
                 &self.prepared_statements[PreparedStatements::TruncateRaftLog],
@@ -2522,7 +2523,7 @@ impl CacheBackend for Session {
             )
             .await
             .map_err(|err| {
-                to_storage_io_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Delete, &err)
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Delete, &err)
             })?;
 
         self.session
@@ -2531,11 +2532,13 @@ impl CacheBackend for Session {
                 (),
             )
             .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::None, ErrorVerb::Delete, &err))
+            .map_err(|err| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::None, ErrorVerb::Delete, &err)
+            })
             .map(|_| ())
     }
     /// Returns the last deleted log id and the last log id
-    async fn get_log_state(&self) -> StdResult<LogState<TypeConfig>, RaftStorageError<NodeId>> {
+    async fn get_log_state(&self) -> StdResult<LogState<TypeConfig>, RaftStorageError<TypeConfig>> {
         async fn get_log_state1(
             session: &InnerSession,
             prepared_statements: &EnumMap<PreparedStatements, PreparedStatement>,
@@ -2557,7 +2560,7 @@ impl CacheBackend for Session {
                 .into_iter()
                 .at_most_one()
                 .map_err(|_| AtMostOneRowSnafu.build())?
-                .map(|meta| from_slice::<LogId<NodeId>>(&meta.data).context(EntryDeSnafu))
+                .map(|meta| from_slice::<LogIdOf<TypeConfig>>(&meta.data).context(EntryDeSnafu))
                 .transpose()?;
 
             let last_log_id = session
@@ -2577,8 +2580,8 @@ impl CacheBackend for Session {
                 .at_most_one()
                 .map_err(|_| AtMostOneRowSnafu.build())?
                 .map(|log| {
-                    from_slice::<Entry<TypeConfig>>(&log.entry)
-                        .map(|entry| *entry.get_log_id())
+                    from_slice::<EntryOf<TypeConfig>>(&log.entry)
+                        .map(|entry| entry.log_id)
                         .context(EntryDeSnafu)
                 })
                 .transpose()?
@@ -2594,15 +2597,20 @@ impl CacheBackend for Session {
 
         get_log_state1(&self.session, &self.prepared_statements, self.node_id)
             .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Read, &err))
+            .map_err(|err| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Read, &err)
+            })
     }
     /// Purge logs upto log_id, inclusive
-    async fn purge(&self, log_id: LogId<NodeId>) -> StdResult<(), RaftStorageError<NodeId>> {
+    async fn purge(
+        &self,
+        log_id: LogIdOf<TypeConfig>,
+    ) -> StdResult<(), RaftStorageError<TypeConfig>> {
         async fn purge1(
             session: &InnerSession,
             prepared_statements: &EnumMap<PreparedStatements, PreparedStatement>,
             node_id: NodeId,
-            log_id: LogId<NodeId>,
+            log_id: LogIdOf<TypeConfig>,
         ) -> Result<()> {
             session
                 .execute_unpaged(
@@ -2639,17 +2647,18 @@ impl CacheBackend for Session {
             log_id,
         )
         .await
-        .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Delete, &err))
+        .map_err(|err| to_storage_io_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Delete, &err))
     }
     /// Read a [StoredSnapshot] to storage, if it exists
     async fn read_snapshot(
         &self,
-    ) -> StdResult<Option<Snapshot<TypeConfig>>, RaftStorageError<NodeId>> {
+    ) -> StdResult<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>, RaftStorageError<TypeConfig>>
+    {
         async fn read_snapshot1(
             session: &InnerSession,
             prepared_statements: &EnumMap<PreparedStatements, PreparedStatement>,
             node_id: NodeId,
-        ) -> Result<Option<Snapshot<TypeConfig>>> {
+        ) -> Result<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>> {
             session
                 .execute_unpaged(
                     &prepared_statements[PreparedStatements::SelectRaftMeta2],
@@ -2676,19 +2685,21 @@ impl CacheBackend for Session {
             .await
             .map_err(|err| {
                 to_storage_io_err(
-                    ErrorSubject::<NodeId>::Snapshot(None),
+                    ErrorSubject::<TypeConfig>::Snapshot(None),
                     ErrorVerb::Read,
                     &err,
                 )
             })
     }
     /// Return the last saved vote by [Self::save_vote] (if any)
-    async fn read_vote(&self) -> StdResult<Option<Vote<NodeId>>, RaftStorageError<NodeId>> {
+    async fn read_vote(
+        &self,
+    ) -> StdResult<Option<VoteOf<TypeConfig>>, RaftStorageError<TypeConfig>> {
         async fn read_vote1(
             session: &InnerSession,
             prepared_statements: &EnumMap<PreparedStatements, PreparedStatement>,
             node_id: NodeId,
-        ) -> Result<Option<Vote<NodeId>>> {
+        ) -> Result<Option<VoteOf<TypeConfig>>> {
             session
                 .execute_unpaged(
                     &prepared_statements[PreparedStatements::SelectRaftMeta2],
@@ -2705,26 +2716,64 @@ impl CacheBackend for Session {
                 .into_iter()
                 .at_most_one()
                 .map_err(|_| AtMostOneRowSnafu.build())?
-                .map(|meta| from_slice::<Vote<NodeId>>(&meta.data).context(VoteDeSnafu))
+                .map(|meta| from_slice::<VoteOf<TypeConfig>>(&meta.data).context(VoteDeSnafu))
                 .transpose()?
                 .pipe(Ok)
         }
 
         read_vote1(&self.session, &self.prepared_statements, self.node_id)
             .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Read, &err))
+            .map_err(|err| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Read, &err)
+            })
+    }
+    async fn read_committed(
+        &self,
+    ) -> StdResult<Option<LogIdOf<TypeConfig>>, RaftStorageError<TypeConfig>> {
+        self.session
+            .execute_unpaged(
+                &self.prepared_statements[PreparedStatements::SelectRaftMeta2],
+                (Into::<BigInt>::into(self.node_id), Flavor::Committed),
+            )
+            .await
+            .map_err(|error| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &error)
+            })?
+            .into_rows_result()
+            .map_err(|error| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &error)
+            })?
+            .rows::<RaftMetadata>()
+            .map_err(|error| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &error)
+            })?
+            .collect::<StdResult<Vec<RaftMetadata>, _>>()
+            .map_err(|error| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &error)
+            })?
+            .into_iter()
+            .at_most_one()
+            .map_err(|error| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &error)
+            })?
+            .map(|metadata| from_slice::<Option<LogIdOf<TypeConfig>>>(&metadata.data))
+            .transpose()
+            .map(|committed| committed.flatten())
+            .map_err(|error| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &error)
+            })
     }
     /// Save a [StoredSnapshot] to storage
     async fn save_snapshot(
         &self,
-        meta: &SnapshotMeta<NodeId, ClusterNode>,
+        meta: &SnapshotMetaOf<TypeConfig>,
         snapshot_bytes: &[u8],
-    ) -> StdResult<(), RaftStorageError<NodeId>> {
+    ) -> StdResult<(), RaftStorageError<TypeConfig>> {
         async fn save_snapshot1(
             session: &InnerSession,
             prepared_statements: &EnumMap<PreparedStatements, PreparedStatement>,
             node_id: NodeId,
-            meta: &SnapshotMeta<NodeId, ClusterNode>,
+            meta: &SnapshotMetaOf<TypeConfig>,
             snapshot: &[u8],
         ) -> Result<()> {
             session
@@ -2751,19 +2800,22 @@ impl CacheBackend for Session {
         .await
         .map_err(|err| {
             to_storage_io_err(
-                ErrorSubject::<NodeId>::Snapshot(None),
+                ErrorSubject::<TypeConfig>::Snapshot(None),
                 ErrorVerb::Write,
                 &err,
             )
         })
     }
     /// Save vote to storage
-    async fn save_vote(&self, vote: &Vote<NodeId>) -> StdResult<(), RaftStorageError<NodeId>> {
+    async fn save_vote(
+        &self,
+        vote: &VoteOf<TypeConfig>,
+    ) -> StdResult<(), RaftStorageError<TypeConfig>> {
         async fn save_vote1(
             session: &InnerSession,
             prepared_statements: &EnumMap<PreparedStatements, PreparedStatement>,
             node_id: NodeId,
-            vote: &Vote<NodeId>,
+            vote: &VoteOf<TypeConfig>,
         ) -> Result<()> {
             session
                 .execute_unpaged(
@@ -2781,20 +2833,50 @@ impl CacheBackend for Session {
 
         save_vote1(&self.session, &self.prepared_statements, self.node_id, vote)
             .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Write, &err))
+            .map_err(|err| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Write, &err)
+            })
     }
-    /// Truncate logs since log_id, inclusive
-    async fn truncate(&self, log_id: LogId<NodeId>) -> StdResult<(), RaftStorageError<NodeId>> {
+    async fn save_committed(
+        &self,
+        committed: Option<LogIdOf<TypeConfig>>,
+    ) -> StdResult<(), RaftStorageError<TypeConfig>> {
+        let data = rmp_serde::to_vec_named(&committed).map_err(|error| {
+            to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Write, &error)
+        })?;
+        self.session
+            .execute_unpaged(
+                &self.prepared_statements[PreparedStatements::InsertRaftMeta1],
+                RaftMetadata {
+                    node_id: NID(self.node_id),
+                    flavor: Flavor::Committed,
+                    data,
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Write, &error)
+            })
+    }
+    /// Truncate logs after `last_log_id`, retaining it. `None` removes every log.
+    async fn truncate_after(
+        &self,
+        last_log_id: Option<LogIdOf<TypeConfig>>,
+    ) -> StdResult<(), RaftStorageError<TypeConfig>> {
+        let first_removed = last_log_id.map(|log_id| log_id.index + 1).unwrap_or(0);
         self.session
             .execute_unpaged(
                 &self.prepared_statements[PreparedStatements::DeleteRaftLog2],
                 (
                     Into::<BigInt>::into(self.node_id),
-                    Into::<BigInt>::into(log_id.index),
+                    Into::<BigInt>::into(first_removed),
                 ),
             )
             .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Delete, &err))
+            .map_err(|err| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Delete, &err)
+            })
             .map(|_| ())
     }
     /// Get a series of log entries from storage.
@@ -2802,14 +2884,14 @@ impl CacheBackend for Session {
         &self,
         lower_bound: Bound<&u64>,
         upper_bound: Bound<&u64>,
-    ) -> StdResult<Vec<Entry<TypeConfig>>, RaftStorageError<NodeId>> {
+    ) -> StdResult<Vec<EntryOf<TypeConfig>>, RaftStorageError<TypeConfig>> {
         async fn try_get_log_entries1(
             session: &InnerSession,
             prepared_statements: &EnumMap<PreparedStatements, PreparedStatement>,
             node_id: NodeId,
             lower_bound: Bound<&u64>,
             upper_bound: Bound<&u64>,
-        ) -> Result<Vec<Entry<TypeConfig>>> {
+        ) -> Result<Vec<EntryOf<TypeConfig>>> {
             let node_id = Into::<BigInt>::into(node_id);
             // This seems prolix... see if I can tighten this up when I move to prepared statements
             match (lower_bound, upper_bound) {
@@ -2904,14 +2986,14 @@ impl CacheBackend for Session {
             .rows::<RaftLog>()
             .context(TypedRowsSnafu)?
             // At this point, we have an iterator over `Result<RaftLog, DeserializationError>`, and
-            // I need to fallibly deserialize the `entry` field to an `Entry<TypeConfig>`. I guess
+            // I need to fallibly deserialize the `entry` field to an `EntryOf<TypeConfig>`. I guess
             // I'd prefer to do one pass, at the cost of a more complex lambda:
             .map(|res| {
                 res.context(RaftLogDeSnafu).and_then(|log| {
-                    from_slice::<Entry<TypeConfig>>(log.entry.as_slice()).context(EntryDeSnafu)
+                    from_slice::<EntryOf<TypeConfig>>(log.entry.as_slice()).context(EntryDeSnafu)
                 })
             })
-            .collect::<Result<Vec<Entry<TypeConfig>>>>()
+            .collect::<Result<Vec<EntryOf<TypeConfig>>>>()
         }
 
         try_get_log_entries1(
@@ -2922,6 +3004,6 @@ impl CacheBackend for Session {
             upper_bound,
         )
         .await
-        .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Read, &err))
+        .map_err(|err| to_storage_io_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Read, &err))
     }
 }

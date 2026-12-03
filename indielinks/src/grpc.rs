@@ -165,7 +165,7 @@ impl protobuf::grpc_service_server::GrpcService for GrpcService {
         self.cache_node
             .read()
             .await
-            .vote(VoteRequest::<NodeId>::try_from(req.into_inner()).map_err(to_tonic)?)
+            .vote(VoteRequest::<TypeConfig>::try_from(req.into_inner()).map_err(to_tonic)?)
             .await
             .map_err(to_tonic)?
             .conv::<protobuf::VoteResponse>()
@@ -606,6 +606,10 @@ async fn init_cluster(
                 openraft::error::InitializeError::NotInMembers(not_in_members) => {
                     error!("Initialization failed: {not_in_members:#?}");
                     (StatusCode::BAD_REQUEST, Json(not_in_members)).into_response()
+                }
+                openraft::error::InitializeError::InvalidMembership(invalid_membership) => {
+                    error!("Initialization failed: {invalid_membership:#?}");
+                    (StatusCode::BAD_REQUEST, Json(invalid_membership)).into_response()
                 }
             },
             RaftError::Fatal(fatal) => {

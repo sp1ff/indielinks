@@ -190,6 +190,7 @@ message InstallSnapshotResponse {
 message VoteRequest {
     Vote vote = 1;
     LogId last_log_id = 2;
+    Vote leadership_transfer_from = 3;
 }
 
 message VoteResponse {

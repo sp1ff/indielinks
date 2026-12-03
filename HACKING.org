@@ -171,6 +171,19 @@ The production deployment at https://indiemark.sh runs as three EC2 nodes behind
 
 Thereafter, =admin/aws-deploy= rolls out new packages one node at a time and =admin/aws-teardown= destroys the service (leaving the data).
 
+** Upgrading OpenRaft from 0.9 to 0.10
+
+The OpenRaft 0.10 release requires a cold restart rather than the normal rolling deployment:
+
+  1. Stop =indielinks= on every node. Do not leave any 0.9 process running.
+  2. Back up and verify the DynamoDB tables containing the Raft log, metadata, and snapshots.
+  3. Install the upgraded package on every node without deleting or reinitializing the Raft data.
+  4. Start every node. Do not mix 0.9 and 0.10 processes in one cluster.
+  5. Request =/healthcheck= from each node and verify status 202 with response body =READY=.
+
+This procedure preserves the existing cluster membership and log. Do not call
+=POST /ops/cache/init-cluster= after the upgrade.
+
 Conventions worth knowing before hacking on this:
 
   - The AWS ports differ from the developer stacks: 20676 public, 20677 admin (loopback only), 20678 Raft gRPC (see =conf/indielinksd-aws.ncl=).

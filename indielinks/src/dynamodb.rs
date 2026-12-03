@@ -28,6 +28,7 @@
 use std::{
     cmp::min,
     collections::{HashMap, HashSet, VecDeque},
+    io::Cursor,
     ops::Bound,
     pin::Pin,
     result::Result as StdResult,
@@ -40,11 +41,12 @@ use chrono::{DateTime, Duration, Utc};
 use futures::{stream::BoxStream, Stream};
 use indielinks_cache::{
     raft::{LogEntryIterator, StoredSnapshot, StoredSnapshotRef},
-    types::{ClusterNode, NodeId, TypeConfig},
+    types::{NodeId, TypeConfig},
 };
 use itertools::Itertools;
 use openraft::{
-    Entry, ErrorSubject, ErrorVerb, LogId, LogState, Snapshot, SnapshotMeta, StorageError, Vote,
+    type_config::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf},
+    ErrorSubject, ErrorVerb, LogState, StorageError,
 };
 use pin_project::pin_project;
 use rmp_serde::{from_slice, to_vec};
@@ -465,7 +467,7 @@ pub enum Error {
     },
     #[snafu(display("Failed to write vote {vote:?} to the database: {source}"))]
     VotePut {
-        vote: Vote<NodeId>,
+        vote: VoteOf<TypeConfig>,
         #[snafu(source(from(SdkError<PutItemError, HttpResponse>, Box::new)))]
         source: Box<SdkError<PutItemError, HttpResponse>>,
         backtrace: Backtrace,
@@ -2306,7 +2308,7 @@ impl CacheBackend for Client {
     async fn append(
         &self,
         entries: &mut dyn LogEntryIterator,
-    ) -> StdResult<(), StorageError<NodeId>> {
+    ) -> StdResult<(), StorageError<TypeConfig>> {
         async fn append1(
             client: &::aws_sdk_dynamodb::Client,
             node_id: NodeId,
@@ -2351,10 +2353,12 @@ impl CacheBackend for Client {
 
         append1(&self.client, self.node_id, entries)
             .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Write, &err))
+            .map_err(|err| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Write, &err)
+            })
     }
     /// Drop all rows in `raft_log` and `raft_metadata`
-    async fn drop_all_rows(&self) -> StdResult<(), StorageError<NodeId>> {
+    async fn drop_all_rows(&self) -> StdResult<(), StorageError<TypeConfig>> {
         // DynamoDB doesn't have a truncate operation, so I'll just scan & batch write
         // (again, not atomic) At this point, this is only for use with testing, so maybe not a big
         // deal.
@@ -2438,12 +2442,12 @@ impl CacheBackend for Client {
             Ok(())
         }
 
-        drop1(&self.client)
-            .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::None, ErrorVerb::Delete, &err))
+        drop1(&self.client).await.map_err(|err| {
+            to_storage_io_err(ErrorSubject::<TypeConfig>::None, ErrorVerb::Delete, &err)
+        })
     }
     /// Returns the last deleted log id and the last log id.
-    async fn get_log_state(&self) -> StdResult<LogState<TypeConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&self) -> StdResult<LogState<TypeConfig>, StorageError<TypeConfig>> {
         async fn get_log_state1(
             client: &::aws_sdk_dynamodb::Client,
             node_id: NodeId,
@@ -2467,7 +2471,7 @@ impl CacheBackend for Client {
                 .transpose()
                 .context(RaftMetaDeSnafu)?
                 .map(|meta: RaftMetadata| {
-                    from_slice::<LogId<NodeId>>(&meta.data).context(RaftMetaDecodeSnafu)
+                    from_slice::<LogIdOf<TypeConfig>>(&meta.data).context(RaftMetaDecodeSnafu)
                 })
                 .transpose()?;
 
@@ -2490,7 +2494,7 @@ impl CacheBackend for Client {
                 .map(from_item::<HashMap<String, AttributeValue>, RaftLog>)
                 .transpose()
                 .context(RaftLogDeSnafu)?
-                .map(|log| from_slice::<Entry<TypeConfig>>(&log.entry))
+                .map(|log| from_slice::<EntryOf<TypeConfig>>(&log.entry))
                 .transpose()
                 .context(RaftLogDecodeSnafu)?
                 .map(|entry| entry.log_id)
@@ -2504,15 +2508,17 @@ impl CacheBackend for Client {
 
         get_log_state1(&self.client, self.node_id)
             .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Read, &err))
+            .map_err(|err| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Read, &err)
+            })
     }
     /// Purge logs upto log_id, inclusive
     // This is particularly painful because, AFAIK, DDB offers no "range delete" operation
-    async fn purge(&self, log_id: LogId<NodeId>) -> StdResult<(), StorageError<NodeId>> {
+    async fn purge(&self, log_id: LogIdOf<TypeConfig>) -> StdResult<(), StorageError<TypeConfig>> {
         async fn purge1(
             client: &::aws_sdk_dynamodb::Client,
             node_id: NodeId,
-            log_id: LogId<NodeId>,
+            log_id: LogIdOf<TypeConfig>,
         ) -> Result<()> {
             // First step; ask for all the items whose hash key is `node_id` and whose sort key is
             // <= `log_id.index`
@@ -2585,14 +2591,18 @@ impl CacheBackend for Client {
 
         purge1(&self.client, self.node_id, log_id)
             .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Delete, &err))
+            .map_err(|err| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Delete, &err)
+            })
     }
     /// Read a [StoredSnapshot] to storage, if it exists
-    async fn read_snapshot(&self) -> StdResult<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
+    async fn read_snapshot(
+        &self,
+    ) -> StdResult<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>, StorageError<TypeConfig>> {
         async fn read_snapshot1(
             client: &::aws_sdk_dynamodb::Client,
             node_id: NodeId,
-        ) -> Result<Option<Snapshot<TypeConfig>>> {
+        ) -> Result<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>> {
             client
                 .get_item()
                 .table_name("raft_metadata")
@@ -2620,17 +2630,17 @@ impl CacheBackend for Client {
             .await
             .map_err(|err| {
                 to_storage_io_err(
-                    ErrorSubject::<NodeId>::Snapshot(None),
+                    ErrorSubject::<TypeConfig>::Snapshot(None),
                     ErrorVerb::Read,
                     &err,
                 )
             })
     }
-    async fn read_vote(&self) -> StdResult<Option<Vote<NodeId>>, StorageError<NodeId>> {
+    async fn read_vote(&self) -> StdResult<Option<VoteOf<TypeConfig>>, StorageError<TypeConfig>> {
         async fn read_vote1(
             client: &::aws_sdk_dynamodb::Client,
             node_id: NodeId,
-        ) -> Result<Option<Vote<NodeId>>> {
+        ) -> Result<Option<VoteOf<TypeConfig>>> {
             client
                 .get_item()
                 .table_name("raft_metadata")
@@ -2644,27 +2654,59 @@ impl CacheBackend for Client {
                 .transpose()
                 .context(RaftMetaDeSnafu)?
                 .map(|meta: RaftMetadata| {
-                    from_slice::<Vote<NodeId>>(meta.data.as_slice()).context(RaftMetaDecodeSnafu)
+                    from_slice::<VoteOf<TypeConfig>>(meta.data.as_slice())
+                        .context(RaftMetaDecodeSnafu)
                 })
                 .transpose()?
                 .pipe(Ok)
         }
 
-        read_vote1(&self.client, self.node_id)
+        read_vote1(&self.client, self.node_id).await.map_err(|err| {
+            to_storage_io_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Read, &err)
+        })
+    }
+    async fn read_committed(
+        &self,
+    ) -> StdResult<Option<LogIdOf<TypeConfig>>, StorageError<TypeConfig>> {
+        self.client
+            .get_item()
+            .table_name("raft_metadata")
+            .key("node_id", AttributeValue::N(self.node_id.to_string()))
+            .key(
+                "flavor",
+                AttributeValue::N(format!("{}", Flavor::Committed as i8)),
+            )
+            .send()
             .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Read, &err))
+            .map_err(|error| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &error)
+            })?
+            .item
+            .map(from_item)
+            .transpose()
+            .map_err(|error| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &error)
+            })?
+            .map(|metadata: RaftMetadata| {
+                from_slice::<Option<LogIdOf<TypeConfig>>>(metadata.data.as_slice())
+            })
+            .transpose()
+            .map(|committed| committed.flatten())
+            .map_err(|error| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Read, &error)
+            })
     }
     /// Save a [StoredSnapshot] to storage
     async fn save_snapshot(
         &self,
-        meta: &SnapshotMeta<NodeId, ClusterNode>,
+        meta: &SnapshotMetaOf<TypeConfig>,
         snapshot_bytes: &[u8],
-    ) -> StdResult<(), StorageError<NodeId>> {
+    ) -> StdResult<(), StorageError<TypeConfig>> {
         debug!("Saving snapshot");
         async fn save_snapshot1(
             client: &::aws_sdk_dynamodb::Client,
             node_id: NodeId,
-            meta: &SnapshotMeta<NodeId, ClusterNode>,
+            meta: &SnapshotMetaOf<TypeConfig>,
             snapshot: &[u8],
         ) -> Result<()> {
             client
@@ -2689,18 +2731,21 @@ impl CacheBackend for Client {
             .await
             .map_err(|err| {
                 to_storage_io_err(
-                    ErrorSubject::<NodeId>::Snapshot(None),
+                    ErrorSubject::<TypeConfig>::Snapshot(None),
                     ErrorVerb::Write,
                     &err,
                 )
             })
     }
     /// Save vote to storage
-    async fn save_vote(&self, vote: &Vote<NodeId>) -> StdResult<(), StorageError<NodeId>> {
+    async fn save_vote(
+        &self,
+        vote: &VoteOf<TypeConfig>,
+    ) -> StdResult<(), StorageError<TypeConfig>> {
         async fn save_vote1(
             client: &::aws_sdk_dynamodb::Client,
             node_id: NodeId,
-            vote: &Vote<NodeId>,
+            vote: &VoteOf<TypeConfig>,
         ) -> Result<()> {
             client
                 .put_item()
@@ -2721,16 +2766,48 @@ impl CacheBackend for Client {
 
         save_vote1(&self.client, self.node_id, vote)
             .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Vote, ErrorVerb::Write, &err))
+            .map_err(|err| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Vote, ErrorVerb::Write, &err)
+            })
     }
-    /// Truncate logs since log_id, inclusive
+    async fn save_committed(
+        &self,
+        committed: Option<LogIdOf<TypeConfig>>,
+    ) -> StdResult<(), StorageError<TypeConfig>> {
+        let data = rmp_serde::to_vec_named(&committed).map_err(|error| {
+            to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Write, &error)
+        })?;
+        self.client
+            .put_item()
+            .table_name("raft_metadata")
+            .set_item(Some(
+                to_item(&RaftMetadata {
+                    node_id: NID(self.node_id),
+                    flavor: Flavor::Committed,
+                    data,
+                })
+                .map_err(|error| {
+                    to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Write, &error)
+                })?,
+            ))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Store, ErrorVerb::Write, &error)
+            })
+    }
+    /// Truncate logs after `last_log_id`, retaining it. `None` removes every log.
     #[tracing::instrument(skip(self))]
-    async fn truncate(&self, log_id: LogId<NodeId>) -> StdResult<(), StorageError<NodeId>> {
-        debug!("Truncating log to {log_id}");
+    async fn truncate_after(
+        &self,
+        last_log_id: Option<LogIdOf<TypeConfig>>,
+    ) -> StdResult<(), StorageError<TypeConfig>> {
+        debug!("Truncating log after {last_log_id:?}");
         async fn truncate1(
             client: &::aws_sdk_dynamodb::Client,
             node_id: NodeId,
-            log_id: LogId<NodeId>,
+            first_removed: u64,
         ) -> Result<()> {
             // First step; ask for all the items whose hash key is `node_id` and whose sort key is
             // <= `log_id.index`
@@ -2742,7 +2819,10 @@ impl CacheBackend for Client {
                 .expression_attribute_names("#pk", "node_id")
                 .expression_attribute_names("#sk", "log_id")
                 .expression_attribute_values(":pk", AttributeValue::N(node_id.to_string()))
-                .expression_attribute_values(":log_id", AttributeValue::N(log_id.index.to_string()))
+                .expression_attribute_values(
+                    ":log_id",
+                    AttributeValue::N(first_removed.to_string()),
+                )
                 .scan_index_forward(true) // i.e. ascending order
                 .send()
                 .await
@@ -2785,9 +2865,13 @@ impl CacheBackend for Client {
             Ok(())
         }
 
-        truncate1(&self.client, self.node_id, log_id)
-            .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Delete, &err))
+        truncate1(
+            &self.client,
+            self.node_id,
+            last_log_id.map(|log_id| log_id.index + 1).unwrap_or(0),
+        )
+        .await
+        .map_err(|err| to_storage_io_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Delete, &err))
     }
     /// Get a series of log entries from storage.
     #[tracing::instrument(skip(self))]
@@ -2795,13 +2879,13 @@ impl CacheBackend for Client {
         &self,
         lower_bound: Bound<&u64>,
         upper_bound: Bound<&u64>,
-    ) -> StdResult<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+    ) -> StdResult<Vec<EntryOf<TypeConfig>>, StorageError<TypeConfig>> {
         async fn try_get_log_entries1(
             client: &::aws_sdk_dynamodb::Client,
             node_id: NodeId,
             lower_bound: Bound<&u64>,
             upper_bound: Bound<&u64>,
-        ) -> Result<Vec<Entry<TypeConfig>>> {
+        ) -> Result<Vec<EntryOf<TypeConfig>>> {
             let key_condition_expr = format!(
                 "#pk = :node_id{}",
                 match (lower_bound, upper_bound) {
@@ -2854,13 +2938,15 @@ impl CacheBackend for Client {
                 .collect::<StdResult<Vec<RaftLog>, _>>()
                 .context(RaftLogSerSnafu)?
                 .into_iter()
-                .map(|log| from_slice::<Entry<TypeConfig>>(&log.entry))
-                .collect::<StdResult<Vec<Entry<TypeConfig>>, _>>()
+                .map(|log| from_slice::<EntryOf<TypeConfig>>(&log.entry))
+                .collect::<StdResult<Vec<EntryOf<TypeConfig>>, _>>()
                 .context(RaftLogDecodeSnafu)
         }
 
         try_get_log_entries1(&self.client, self.node_id, lower_bound, upper_bound)
             .await
-            .map_err(|err| to_storage_io_err(ErrorSubject::<NodeId>::Logs, ErrorVerb::Read, &err))
+            .map_err(|err| {
+                to_storage_io_err(ErrorSubject::<TypeConfig>::Logs, ErrorVerb::Read, &err)
+            })
     }
 }
