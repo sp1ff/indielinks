@@ -495,9 +495,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-dynamodb"
-version = "1.140.0"
+version = "1.141.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "661040c0a1165acbe71d05b0ad5f718b7535aeff0e442719605f8137a9c03b0e"
+checksum = "813b99cf27e4f4f07395e4abdc7e53a9a745f70c01aeeadfdad902cba6fd4e52"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -511,7 +511,6 @@ dependencies = [
  "aws-smithy-schema",
  "aws-smithy-types",
  "aws-types",
- "bytes",
  "fastrand",
  "http 1.5.0",
  "regex-lite",
