@@ -4689,9 +4689,9 @@ checksum = "ae74d5d9efe7f7d26ab56cafbd0097afa485ccde33b6645f729b0253fde127d8"
 
 [[package]]
 name = "nonempty-collections"
-version = "1.4.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "988fb92b275335f315a9bddf7a8881a02c79c6084e9a626f656f12c50776a045"
+checksum = "13a571cdad743dddbe802d9d50e3154b922dbc2fe1ca9a6f77e2a29ed0ecbb42"
 dependencies = [
  "serde",
 ]
