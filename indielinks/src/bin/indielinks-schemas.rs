@@ -61,6 +61,7 @@
 #![recursion_limit = "256"]
 
 use std::{
+    env::{self, VarError},
     fs, io,
     net::SocketAddr,
     ops::Deref,
@@ -191,9 +192,69 @@ pub enum Error {
     },
 }
 
+impl Error {
+    pub fn backtrace(&self) -> Option<&Backtrace> {
+        match self {
+            Error::Canonicalize {
+                path: _,
+                source: _,
+                backtrace,
+            } => Some(backtrace),
+            Error::DdbSchemaUpdate {
+                source: _,
+                backtrace,
+            } => Some(backtrace),
+            Error::NoEndpoints { backtrace } => Some(backtrace),
+            Error::Parent { path: _, backtrace } => Some(backtrace),
+            Error::Pepper {
+                source: _,
+                backtrace,
+            } => Some(backtrace),
+            Error::ReadConfig {
+                path: _,
+                source: _,
+                backtrace,
+            } => Some(backtrace),
+            Error::Rename {
+                source: _,
+                backtrace,
+            } => Some(backtrace),
+            Error::SigningKeys {
+                source: _,
+                backtrace,
+            } => Some(backtrace),
+            Error::TempFile {
+                path: _,
+                source: _,
+                backtrace,
+            } => Some(backtrace),
+            Error::WriteTempFile {
+                source: _,
+                backtrace,
+            } => Some(backtrace),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Debug for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", Report::from_error(self))
+        write!(f, "{}", Report::from_error(self))?;
+        match (env::var("RUST_BACKTRACE"), self.backtrace()) {
+            (Ok(val), Some(backtrace)) if "1" == &val => {
+                write!(f, "{}", backtrace)
+            }
+            (Ok(_), Some(_)) => {
+                write!(f, "set RUST_BACKTRACE=1 to print a stack trace")
+            }
+            (Ok(_), None) => {
+                write!(f, "(no backtrace available)")
+            }
+            (Err(VarError::NotPresent), _) => Ok(()),
+            (Err(err), _) => {
+                write!(f, "while looking-up RUST_BACKTRACE, {}", err)
+            }
+        }
     }
 }
 
@@ -534,6 +595,7 @@ For each node in the cluster, give this argument once, specify it as local/inter
                     .context(ScyllaSchemaVersionSnafu)?
                     .map(|i| i + 1)
                     .unwrap_or(0) as usize;
+                info!("current schema version: {to_apply}");
                 let _ = iter(CQL_SCHEMAS[to_apply..].iter())
                     .then(|f| f(client.clone()))
                     .collect::<Vec<StdResult<_, _>>>()

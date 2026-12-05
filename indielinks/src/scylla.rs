@@ -215,6 +215,12 @@ pub enum Error {
         #[snafu(source(from(indielinks_shared::scylla::Error, Box::new)))]
         source: Box<indielinks_shared::scylla::Error>,
     },
+    #[snafu(display("The system keyspace appears not to exit"))]
+    NoSystemKeyspace {
+        #[snafu(source(from(scylla::errors::UseKeyspaceError, Box::new)))]
+        source: Box<scylla::errors::UseKeyspaceError>,
+        backtrace: Backtrace,
+    },
     #[snafu(display("While paging a query, {source}"))]
     Pager {
         #[snafu(source(from(scylla::errors::PagerExecutionError, Box::new)))]
@@ -773,22 +779,15 @@ where
 
 /// Retrieve the current schema version (or None, if the database doesn't exist)
 pub async fn get_current_schema_version(session: &InnerSession) -> Result<Option<u32>> {
-    if let Err(err) = session.use_keyspace("indielinks", false).await {
-        if matches!(
-            err,
-            scylla::errors::UseKeyspaceError::RequestError(
-                scylla::errors::RequestAttemptError::DbError(scylla::errors::DbError::Invalid, _)
-            )
-        ) {
-            // Keyspace doesn't exist
-            info!(
-                "The `indielinks` keyspace does not exist; assuming this database is unconfigured."
-            );
-            return Ok(None);
-        } else {
-            error!("get_current_schema_version: {err:?}");
-            return Err(KeyspaceSnafu.into_error(err));
-        }
+    if session
+        .get_cluster_state()
+        .get_keyspace("indielinks")
+        .is_none()
+    {
+        // Keyspace doesn't exist
+        info!("The `indielinks` keyspace does not exist; assuming this database is unconfigured.");
+
+        return Ok(None);
     }
 
     match session
