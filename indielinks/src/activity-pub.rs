@@ -940,7 +940,7 @@ impl Task<Context> for SendReply {
             // field to the database table, like, `sent` to set ourselves up for retry?
             failures
                 .iter()
-                .for_each(|err| log_error!(err, "failed to send a reply"));
+                .for_each(|err| log_error!(err, "failed to send an AcvitityPub Reply"));
 
             match failures.into_iter().next() {
                 Some(err) => Err(ApSnafu.into_error(err)),
