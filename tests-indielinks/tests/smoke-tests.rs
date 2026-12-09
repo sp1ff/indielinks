@@ -87,7 +87,8 @@ use indielinks::{grpc::InitClusterRequest, peppers::Peppers, scylla::execute_cql
 
 use tests_indielinks::{
     activity_pub::{
-        as_follower, context_with_mastodon, posting_creates_note, request_forgery, send_follow,
+        as_follower, context_with_mastodon, outbox_signed_by_key_document,
+        outbox_signed_by_stub_key, posting_creates_note, request_forgery, send_follow,
         send_follow_by_handle, test_sanitization,
     },
     actor::{bad_actor_gives_404, like_actor_mismatch},
@@ -1075,7 +1076,35 @@ inventory::submit!(Test {
 });
 
 inventory::submit!(Test {
-    name: "086like_actor_mismatch",
+    name: "086outbox_signed_by_stub_key",
+    test_fn: |cfg: Configuration, helper| {
+        let (version, pepper) = cfg.pepper.current_pepper().unwrap();
+        Box::pin(outbox_signed_by_stub_key(
+            helper.indielinks(),
+            version,
+            pepper,
+            helper,
+        ))
+    },
+    fixtures: Some(&[FixtureId::ScyllaSingleNode]),
+});
+
+inventory::submit!(Test {
+    name: "087outbox_signed_by_key_document",
+    test_fn: |cfg: Configuration, helper| {
+        let (version, pepper) = cfg.pepper.current_pepper().unwrap();
+        Box::pin(outbox_signed_by_key_document(
+            helper.indielinks(),
+            version,
+            pepper,
+            helper,
+        ))
+    },
+    fixtures: Some(&[FixtureId::ScyllaSingleNode]),
+});
+
+inventory::submit!(Test {
+    name: "088like_actor_mismatch",
     test_fn: |cfg: Configuration, helper| {
         let (version, pepper) = cfg.pepper.current_pepper().unwrap();
         Box::pin(like_actor_mismatch(
@@ -1089,7 +1118,7 @@ inventory::submit!(Test {
 });
 
 inventory::submit!(Test {
-    name: "087test_sanitization",
+    name: "089test_sanitization",
     test_fn: |cfg: Configuration, helper| {
         let (version, pepper) = cfg.pepper.current_pepper().unwrap();
         Box::pin(test_sanitization(
@@ -1103,13 +1132,13 @@ inventory::submit!(Test {
 });
 
 inventory::submit!(Test {
-    name: "088bad_actor_gives_404",
+    name: "090bad_actor_gives_404",
     test_fn: |_: Configuration, helper| { Box::pin(bad_actor_gives_404(helper.indielinks())) },
     fixtures: Some(&[FixtureId::ScyllaSingleNode]),
 });
 
 inventory::submit!(Test {
-    name: "090context_with_mastodon",
+    name: "091context_with_mastodon",
     test_fn: |cfg: Configuration, helper| {
         let (version, pepper) = cfg.pepper.current_pepper().unwrap();
         Box::pin(context_with_mastodon(

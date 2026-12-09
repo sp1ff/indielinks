@@ -44,7 +44,7 @@ use indielinks_cache::{
 use indielinks_shared::acct::Account;
 
 use indielinks::{
-    ap_entities::{Actor, Note},
+    ap_entities::{Actor, Note, PublicKey},
     ap_resolution::ApResolver,
     background_tasks::{
         self, Backend as TasksBackend, BackgroundTask, BackgroundTasks, Config, Context, Sender,
@@ -198,6 +198,8 @@ pub async fn first_background(
     let actor_cache: Cache<GrpcClientFactory, Url, Actor> = Cache::new(0, cache_node.clone());
     let note_cache: Cache<GrpcClientFactory, Url, Note> = Cache::new(1, cache_node.clone());
     let handle_cache: Cache<GrpcClientFactory, Account, Actor> = Cache::new(2, cache_node.clone());
+    let public_key_cache: Cache<GrpcClientFactory, Url, PublicKey> =
+        Cache::new(3, cache_node.clone());
 
     let ap_resolver = Arc::new(ApResolver::new(
         origin.clone(),
@@ -206,6 +208,7 @@ pub async fn first_background(
         Arc::new(actor_cache),
         Arc::new(note_cache),
         Arc::new(handle_cache),
+        Arc::new(public_key_cache),
     ));
 
     // `processor` is now the thing which we can control; we don't need `tasks` any more, so just

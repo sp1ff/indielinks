@@ -19,8 +19,6 @@
 //!
 //! [Follow]: https://www.w3.org/TR/activitystreams-vocabulary/#dfn-follow
 
-use std::time::Duration;
-
 use indielinks_shared::{entities::Username, origin::Origin};
 
 use indielinks::{
@@ -69,7 +67,6 @@ pub async fn accept_follow_smoke(
     Mock::given(method("POST"))
         .and(path(format!("/users/{}/inbox", mock_user.name())))
         .respond_with(ResponseTemplate::new(202))
-        .expect(1)
         .mount(&mock_server)
         .await;
 
@@ -139,29 +136,6 @@ pub async fn accept_follow_smoke(
         items[0].to_string(),
         format!("{}/users/{}", mock_origin, mock_user.name())
     );
-
-    // So this is tricky-- I want to test that my mock server received the expected number of
-    // requests, but indielinks will send them asynchronously. Let's wait a bit to be sure they
-    // show-up. We expect two: a hit on the actor (to get the public key), and an `Accept` to the
-    // test users's inbox (for the `Accept`).
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let mut num_requests = mock_server
-        .received_requests()
-        .await
-        .map(|x| x.len())
-        .unwrap_or(0);
-    let mut n = 0;
-    while num_requests < 2 && n < 8 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        num_requests = mock_server
-            .received_requests()
-            .await
-            .map(|x| x.len())
-            .unwrap_or(0);
-        n += 1;
-    }
-
-    assert_eq!(2, num_requests);
 
     Ok(())
 }

@@ -616,7 +616,7 @@ async fn verify_signature_core(
 
     // Alright, the next step is to resolve the "key ID" to an actual, you know, key:
     let key_id = &parsed_http_signature.key_id;
-    debug!("Resolving key ID {}", key_id);
+    // We're going just just sign all our requests with the instance actor's key:
     let principal = Either::Right(instance_key.clone());
 
     // Our next step is to resolve the signing `Actor`. If they're gone, we'll need
@@ -635,9 +635,14 @@ async fn verify_signature_core(
     // Or 404 Not Found 🤷
     use crate::ap_entities::Error::FailedAp as FailedApError;
     use crate::ap_resolution::Error::Ap as ApError;
+
+    // The keyId must always be a valid Url.
     let key_id = Url::parse(key_id).context(BadKeyIdSnafu)?;
-    let actor = match ap_resolver.get_actor(principal.as_ref(), &key_id).await {
-        Ok(actor) => actor,
+    let public_key = match ap_resolver
+        .keyid_to_public_key(principal.as_ref(), &key_id)
+        .await
+    {
+        Ok(public_key) => public_key,
         Err(ApError {
             source: FailedApError { rsp, backtrace: _ },
         }) if rsp.status() == StatusCode::GONE
@@ -659,28 +664,11 @@ async fn verify_signature_core(
         }
     };
 
-    // Guard against request forgery: an attacker (call him "mallory") could craft a request,
-    // signed with his private key, with a key ID naming a document in his control. That
-    // document could be a legit Actor, but naming SOMEONE ELSE (call her "alice"). Let's check
-    // that the returned Actor ID matches that in the key ID:
+    // Very irritating-- I'll refactor this more cleanly once I get some of the below issues
+    // cleaned-up.
+    let mut actor_id = public_key.owner().clone();
 
-    // Seems ugly; I really ought to be able to get a read-only view into the existing
-    // instance (i.e. without making a clone).
-    fn no_fragment(url: &Url) -> Url {
-        let mut url = url.clone();
-        url.set_fragment(None);
-        url
-    }
-
-    if no_fragment(&key_id) != no_fragment(actor.id()) {
-        return RequestForgerySnafu {
-            key_id: Box::new(key_id),
-            actor_id: Box::new(actor.id().clone()),
-        }
-        .fail();
-    }
-
-    let public_key = actor.public_key().context(PublicKeySnafu)?;
+    let public_key: picky::key::PublicKey = public_key.try_into().context(PublicKeySnafu)?;
 
     // Per the draft "Implementations MUST be able to discover metadata about the key from the
     // `keyId` such that they can determine the type of digital signature algorithm to employ
@@ -729,36 +717,48 @@ async fn verify_signature_core(
         .inspect_err(|err| log_error!(err, "signature validation failed"))
         .is_err()
     {
-        // This is a bit speculative: I've been seeing a number of validation failure on messages
-        // signed by the indieweb.social instance actor. I compared the public key logged above with
-        // that which was returned to a `curl` call, and they were two different keys, leading me to
-        // suspect they're rotating the key.
+        // Try again, ignoring the query string
+        if parts.uri.query().is_some()
+            && workaround_602(&parsed_http_signature, &public_key, &parts, true)
+                .inspect_err(|err| log_error!(err, "SECOND signature validation failed"))
+                .is_ok()
+        {
+            debug!("verifying the signature without the query string worked");
+        } else {
+            // This is a bit speculative: I've been seeing a number of validation failure on messages
+            // signed by the indieweb.social instance actor. I compared the public key logged above with
+            // that which was returned to a `curl` call, and they were two different keys, leading me to
+            // suspect they're rotating the key.
 
-        // Since a bad signature is so rare, I decided to try flushing the `Actor` from the cache,
-        // re-fetch, and try again. We'll see.
-        let actor = ap_resolver
-            .refresh_actor(principal.as_ref(), &key_id)
-            .await
-            .context(ResolveKeyIdSnafu)?;
-        let public_key = actor.public_key().context(PublicKeySnafu)?;
-
-        match workaround_602(&parsed_http_signature, &public_key, &parts, false) {
-            Ok(_) => (),
-            Err(err) if parts.uri.query().is_some() => {
-                log_error!(
-                    err,
-                    "SECOND signature validation failed; attempting fallback"
-                );
-                workaround_602(&parsed_http_signature, &public_key, &parts, true)
-                    .context(BadSignatureSnafu)
-                    .inspect_err(|err| log_error!(err, "THIRD siganture validation failed"))?;
-            }
-            Err(err) => {
-                log_error!(err, "SECOND signature validation failed");
-                return Err(BadSignatureSnafu.into_error(err));
+            // Since a bad signature is so rare, I decided to try flushing the `PublicKey` from the cache,
+            // re-fetch, and try again. We'll see.
+            let public_key = ap_resolver
+                .refresh_public_key(principal.as_ref(), &key_id)
+                .await
+                .context(ResolveKeyIdSnafu)?;
+            actor_id = public_key.owner().clone();
+            let public_key = public_key.try_into().context(PublicKeySnafu)?;
+            if let Err(err) = workaround_602(&parsed_http_signature, &public_key, &parts, false) {
+                log_error!(err, "THIRD signature validation failed");
+                // Sigh...
+                if parts.uri.query().is_some()
+                    && workaround_602(&parsed_http_signature, &public_key, &parts, true)
+                        .inspect_err(|err| log_error!(err, "FINAL signature validation failed"))
+                        .is_ok()
+                {
+                    debug!("verifying the signature without the query string worked after refreshing the public key");
+                } else {
+                    return Err(BadSignatureSnafu.into_error(err));
+                }
             }
         }
     }
+
+    // Finally, we need to resolve `actor_id` to a full `Actor`-- should be in cache
+    let actor = ap_resolver
+        .get_actor(principal.as_ref(), &actor_id)
+        .await
+        .context(ResolveKeyIdSnafu)?;
 
     // If we're here, we verified the signature; re-assemble the request & pass it on:
     Ok((

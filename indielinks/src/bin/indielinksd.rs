@@ -84,7 +84,7 @@ use indielinks_shared::acct::Account;
 
 use indielinks::{
     actor::make_router as make_actor_router,
-    ap_entities::{Actor, Note},
+    ap_entities::{Actor, Note, PublicKey},
     ap_resolution::ApResolver,
     background_tasks::{self, Backend as TasksBackend, BackgroundTasks, Context},
     bookmarklets::make_router as make_bookmarklets_router,
@@ -97,7 +97,7 @@ use indielinks::{
     delicious::make_router as make_delicious_router,
     grpc::{
         make_router as make_cache_router, GrpcService, ACCOUNT_TO_ACTOR, ACTOR_ID_TO_ACTOR,
-        NOTE_ID_TO_NOTE,
+        KEYID_TO_PUBLIC_KEY, NOTE_ID_TO_NOTE,
     },
     home_timeline::HomeTimelines,
     http::{HostKey, HygienicMakeSpan, HygienicOnRequest, HygienicOnResponse},
@@ -1078,6 +1078,10 @@ async fn serve(
             ACCOUNT_TO_ACTOR,
             cache_node.clone(),
         ));
+        let public_keys = Arc::new(Cache::<GrpcClientFactory, Url, PublicKey>::new(
+            KEYID_TO_PUBLIC_KEY,
+            cache_node.clone(),
+        ));
         let ap_resolver = Arc::new(ApResolver::new(
             cfg.public_origin.clone(),
             ap_client.clone(),
@@ -1085,6 +1089,7 @@ async fn serve(
             actors.clone(),
             notes.clone(),
             handles.clone(),
+            public_keys.clone(),
         ));
 
         let home_timelines = Arc::new(TokioMutex::new(HomeTimelines::new(nonzero!(256usize))));
@@ -1123,6 +1128,7 @@ async fn serve(
             actors.clone(),
             notes.clone(),
             handles.clone(),
+            public_keys.clone(),
         ));
 
         let state = Arc::new(
@@ -1186,6 +1192,7 @@ async fn serve(
                 actors,
                 notes,
                 handles,
+                public_keys,
                 state.clone()
             )),
             grpc_nfy.notified()
