@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use snafu::prelude::*;
 use tap::Pipe;
 use tower_http::{cors::CorsLayer, set_header::SetResponseHeaderLayer};
-use tracing::{debug, error};
+use tracing::{debug, error, info};
 
 use indielinks_shared::{
     api::{
@@ -72,6 +72,7 @@ use crate::{
     peppers::Peppers,
     signing_keys::SigningKeys,
     storage::{self, Backend as StorageBackend, DateRange, Error as StorError},
+    token,
     util::UpToThree,
 };
 
@@ -583,10 +584,20 @@ pub async fn authenticate(
             delicious_auth_success.add(1, &[]);
             next.run(request).await
         }
-        // I want to be careful about what sort of information we reveal to our caller...
-        Err(err) => {
-            error!("indielinks failed to authenticate this request: {err}");
+        Err(err)
+            if matches!(&err,
+                        Error::InvalidCredentials {
+                            source: authn::Error::Token { source, .. },
+                        } if matches!(**source, token::Error::Expired { .. })
+            ) =>
+        {
+            info!("the proffered token is expired; please refresh");
             delicious_auth_failures.add(1, &[]);
+            err.into_response()
+        }
+        Err(err) => {
+            delicious_auth_failures.add(1, &[]);
+            error!("indielinks failed to authenticate this request: {err}");
             err.into_response()
         }
     }
