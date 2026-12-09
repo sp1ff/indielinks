@@ -127,7 +127,7 @@ use axum::Json;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use either::Either;
-use http::{Method, Request};
+use http::{Method, Request, StatusCode};
 use lazy_static::lazy_static;
 use nonempty_collections::NEVec;
 use picky::key::PublicKey as PickyPublicKey;
@@ -137,7 +137,7 @@ use serde_json::Value;
 use snafu::{Backtrace, OptionExt, ResultExt, Snafu};
 use tap::Pipe;
 use tower::ServiceExt;
-use tracing::error;
+use tracing::{error, info};
 use url::Url;
 use uuid::Uuid;
 
@@ -2749,7 +2749,15 @@ where
 
     if !response.status().is_success() {
         let (parts, body) = response.into_parts();
-        error!("{}", String::from_utf8_lossy(&body));
+        match parts.status {
+            StatusCode::GONE | StatusCode::FORBIDDEN => {
+                info!("response: {}", parts.status);
+            }
+            _ => {
+                error!("{}", String::from_utf8_lossy(&body));
+            }
+        }
+
         return FailedApSnafu {
             rsp: http::Response::from_parts(parts, body),
         }

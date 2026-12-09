@@ -785,7 +785,9 @@ async fn logout(
                 .unwrap()
         }
         Err(err) => {
-            error!("{err:?}");
+            // This can happen for a variety of reasons; unfortunately, at this point, we've lost
+            // the reason that we didn't authenticate the caller.
+            info!("{err:?}");
             user_logouts_failures.add(1, &[]);
             StatusCode::UNAUTHORIZED.into_response()
         }
