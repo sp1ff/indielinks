@@ -48,7 +48,7 @@ use url::Url;
 use indielinks_shared::acct::Account;
 
 use crate::{
-    ap_entities::{Actor, Item, Note},
+    ap_entities::{Actor, Item, Note, PublicKey},
     app_logic,
     cache::{GrpcClientFactory, SLOT_TOP_K_TAGS},
     indielinks::Indielinks,
@@ -88,6 +88,7 @@ pub struct GrpcService {
     actors: Arc<Cache<GrpcClientFactory, Url, Actor>>,
     notes: Arc<Cache<GrpcClientFactory, Url, Note>>,
     handles: Arc<Cache<GrpcClientFactory, Account, Actor>>,
+    public_keys: Arc<Cache<GrpcClientFactory, Url, PublicKey>>,
     state: Arc<Indielinks>,
 }
 
@@ -97,6 +98,7 @@ impl GrpcService {
         actors: Arc<Cache<GrpcClientFactory, Url, Actor>>,
         notes: Arc<Cache<GrpcClientFactory, Url, Note>>,
         handles: Arc<Cache<GrpcClientFactory, Account, Actor>>,
+        public_keys: Arc<Cache<GrpcClientFactory, Url, PublicKey>>,
         state: Arc<Indielinks>,
     ) -> GrpcService {
         GrpcService {
@@ -104,6 +106,7 @@ impl GrpcService {
             actors,
             notes,
             handles,
+            public_keys,
             state,
         }
     }
@@ -120,6 +123,7 @@ pub const FOLLOWER_TO_PUBLIC_INBOX: u64 = 1000; // Unused, but will be needed, s
 pub const ACTOR_ID_TO_ACTOR: u64 = 1001;
 pub const NOTE_ID_TO_NOTE: u64 = 1002;
 pub const ACCOUNT_TO_ACTOR: u64 = 1003;
+pub const KEYID_TO_PUBLIC_KEY: u64 = 1004;
 
 #[tonic::async_trait]
 impl protobuf::grpc_service_server::GrpcService for GrpcService {
@@ -200,6 +204,15 @@ impl protobuf::grpc_service_server::GrpcService for GrpcService {
                     rmp_serde::from_slice::<Actor>(req.value.as_slice()).map_err(to_tonic)?;
                 self.handles.insert(key, value).await.map_err(to_tonic)?;
             }
+            KEYID_TO_PUBLIC_KEY => {
+                let key = rmp_serde::from_slice::<Url>(req.key.as_slice()).map_err(to_tonic)?;
+                let value =
+                    rmp_serde::from_slice::<PublicKey>(req.value.as_slice()).map_err(to_tonic)?;
+                self.public_keys
+                    .insert(key, value)
+                    .await
+                    .map_err(to_tonic)?
+            }
             _ => {
                 return Err(tonic::Status::invalid_argument(format!(
                     "Unknown cache {}",
@@ -246,6 +259,16 @@ impl protobuf::grpc_service_server::GrpcService for GrpcService {
             ACCOUNT_TO_ACTOR => {
                 let key = rmp_serde::from_slice::<Account>(req.key.as_slice()).map_err(to_tonic)?;
                 self.handles
+                    .get(&key)
+                    .await
+                    .map_err(to_tonic)?
+                    .map(|rsp| rmp_serde::to_vec_named(&rsp).map_err(to_tonic))
+                    .transpose()?
+            }
+            KEYID_TO_PUBLIC_KEY => {
+                let key = rmp_serde::from_slice::<Url>(req.key.as_slice()).map_err(to_tonic)?;
+
+                self.public_keys
                     .get(&key)
                     .await
                     .map_err(to_tonic)?

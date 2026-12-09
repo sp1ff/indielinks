@@ -352,6 +352,12 @@ impl From<Username> for String {
     }
 }
 
+impl From<&Username> for Username {
+    fn from(value: &Username) -> Self {
+        value.clone()
+    }
+}
+
 impl From<&Username> for String {
     fn from(value: &Username) -> Self {
         value.0.clone()
@@ -416,12 +422,6 @@ impl TryFrom<String> for Username {
         } else {
             BadUsernameSnafu { name }.fail()
         }
-    }
-}
-
-impl From<&Username> for Username {
-    fn from(value: &Username) -> Self {
-        value.clone()
     }
 }
 

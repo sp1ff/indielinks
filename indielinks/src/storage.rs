@@ -315,6 +315,13 @@ pub async fn user_for_username(
         .pipe(Ok)
 }
 
+pub async fn user_for_username1(
+    storage: &(dyn Backend + Send + Sync),
+    username: Username,
+) -> StdResult<User, Error> {
+    user_for_username(storage, &username).await
+}
+
 /// Retrieve a [Note], whether a post or an ActivityPub like, reply or share
 pub async fn get_note(
     origin: &Origin,

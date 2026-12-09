@@ -27,7 +27,7 @@ use url::Url;
 use indielinks_shared::acct::Account;
 
 use crate::{
-    ap_entities::{Actor, Note},
+    ap_entities::{Actor, Note, PublicKey},
     cache::GrpcClientFactory,
     define_metric,
 };
@@ -35,12 +35,14 @@ use crate::{
 define_metric! { "ap-resolution.actors.count", actors_count, Sort::IntegralGauge }
 define_metric! { "ap-resolution.notes.count", notes_count, Sort::IntegralGauge }
 define_metric! { "ap-resolution.handles.count", handles_count, Sort::IntegralGauge }
+define_metric! { "ap-resolution.public-keys.count", public_keys_count, Sort::IntegralGauge }
 
 pub async fn produce_metrics(
     shutdown: Arc<Notify>,
     actors: Arc<Cache<GrpcClientFactory, Url, Actor>>,
     notes: Arc<Cache<GrpcClientFactory, Url, Note>>,
     handles: Arc<Cache<GrpcClientFactory, Account, Actor>>,
+    public_keys: Arc<Cache<GrpcClientFactory, Url, PublicKey>>,
 ) {
     let mut done = false;
 
@@ -49,6 +51,7 @@ pub async fn produce_metrics(
         actors_count.record(actors.count() as u64, &[]);
         notes_count.record(notes.count() as u64, &[]);
         handles_count.record(handles.count() as u64, &[]);
+        public_keys_count.record(public_keys.count() as u64, &[]);
 
         trace!("Produced counts for AP resolution; sleeping for 60 seconds.");
 

@@ -51,7 +51,10 @@ use indielinks::{
     peppers::{Pepper, Version as PepperVersion},
 };
 
-use crate::{helper::Helper, make_signed_request, peer_actor, PeerUser, TEST_USER_AGENT};
+use crate::{
+    helper::Helper, make_signed_request, make_signed_request_with_key_id, peer_actor, PeerUser,
+    TEST_USER_AGENT,
+};
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //                                           utilities                                            //
@@ -98,6 +101,224 @@ pub async fn setup_test(
         .build()?;
 
     Ok((mock_server, mock_user, client))
+}
+
+/// A keyId may resolve to a "stubbed" actor document rather than a full actor.
+///
+/// Some peers serve a partial actor at the keyId URL with the `publicKey` embedded. The server
+/// must follow the `publicKey.owner` field to fetch the full actor and then verify that the full
+/// actor's `publicKey.id` matches the original keyId. The signed GET on the local user's outbox
+/// should succeed.
+pub async fn outbox_signed_by_stub_key(
+    indielinks: Url,
+    pepper_version: PepperVersion,
+    pepper_key: Pepper,
+    helper: Arc<dyn Helper + Send + Sync>,
+) -> Result<(), Failed> {
+    let username = Username::new("outbox_stub_key_user").unwrap(/* known good */);
+
+    helper.remove_user(&username).await?;
+
+    let alice = PeerUser {
+        name: Username::new("alice").unwrap(/* known good */),
+        priv_key: PrivateKey::generate_rsa(2048)?,
+    };
+
+    let mock_server = MockServer::start().await;
+    let mock_origin: Origin = mock_server.uri().try_into()?;
+
+    let alice_pub_key_pem = alice.pub_key()?.to_pem_str()?;
+    let alice_actor_id = format!("{mock_origin}/users/alice");
+    let alice_key_id = format!("{mock_origin}/users/alice/main-key");
+
+    // The keyId endpoint returns a stubbed actor containing the public key.
+    let stubbed_actor = json!({
+        "@context": [
+            "https://w3id.org/security/v1",
+            "https://www.w3.org/ns/activitystreams"
+        ],
+        "id": &alice_actor_id,
+        "preferredUsername": "alice",
+        "publicKey": {
+            "id": &alice_key_id,
+            "owner": &alice_actor_id,
+            "publicKeyPem": &alice_pub_key_pem,
+        },
+        "type": "Person"
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/users/alice/main-key"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(stubbed_actor.to_string())
+                .insert_header("Content-Type", "application/activity+json"),
+        )
+        .mount(&mock_server)
+        .await;
+
+    // The full actor at the owner URL must advertise the same keyId.
+    let full_actor = json!({
+        "@context": [
+            "https://w3id.org/security/v1",
+            "https://www.w3.org/ns/activitystreams"
+        ],
+        "type": "Person",
+        "id": &alice_actor_id,
+        "preferredUsername": "alice",
+        "inbox": format!("{mock_origin}/users/alice/inbox"),
+        "outbox": format!("{mock_origin}/users/alice/outbox"),
+        "publicKey": {
+            "id": &alice_key_id,
+            "owner": &alice_actor_id,
+            "publicKeyPem": &alice_pub_key_pem,
+        }
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/users/alice"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(full_actor.to_string())
+                .insert_header("Content-Type", "application/activity+json"),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let client = Client::builder().user_agent(TEST_USER_AGENT).build()?;
+
+    helper
+        .create_user(
+            &pepper_version,
+            &pepper_key,
+            &username,
+            &TEST_PASSWORD,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await?;
+
+    let request = make_signed_request_with_key_id(
+        axum::http::Method::GET,
+        indielinks.join(&format!("/users/{username}/outbox"))?,
+        reqwest::Body::default(),
+        &alice_key_id,
+        alice.priv_key(),
+    )
+    .await?;
+
+    let rsp = client.execute(request).await?;
+    assert_eq!(
+        rsp.status(),
+        reqwest::StatusCode::OK,
+        "request signed with a stub keyId should succeed"
+    );
+
+    Ok(())
+}
+
+/// A keyId may resolve to a standalone `PublicKey` document rather than an actor.
+///
+/// Some peers serve only the public key at the keyId URL. The server must follow the key's
+/// `owner` field to fetch the full actor and then verify that the full actor's `publicKey.id`
+/// matches the original keyId. The signed GET on the local user's outbox should succeed.
+pub async fn outbox_signed_by_key_document(
+    indielinks: Url,
+    pepper_version: PepperVersion,
+    pepper_key: Pepper,
+    helper: Arc<dyn Helper + Send + Sync>,
+) -> Result<(), Failed> {
+    let username = Username::new("outbox_key_doc_user").unwrap(/* known good */);
+
+    helper.remove_user(&username).await?;
+
+    let alice = PeerUser {
+        name: Username::new("alice").unwrap(/* known good */),
+        priv_key: PrivateKey::generate_rsa(2048)?,
+    };
+
+    let mock_server = MockServer::start().await;
+    let mock_origin: Origin = mock_server.uri().try_into()?;
+
+    let alice_pub_key_pem = alice.pub_key()?.to_pem_str()?;
+    let alice_actor_id = format!("{mock_origin}/users/alice");
+    let alice_key_id = format!("{mock_origin}/users/alice/main-key");
+
+    // The keyId endpoint returns a standalone public key object.
+    let key_document = json!({
+        "id": &alice_key_id,
+        "owner": &alice_actor_id,
+        "publicKeyPem": &alice_pub_key_pem,
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/users/alice/main-key"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(key_document.to_string())
+                .insert_header("Content-Type", "application/activity+json"),
+        )
+        .mount(&mock_server)
+        .await;
+
+    // The full actor at the owner URL must advertise the same keyId.
+    let full_actor = json!({
+        "@context": [
+            "https://w3id.org/security/v1",
+            "https://www.w3.org/ns/activitystreams"
+        ],
+        "type": "Person",
+        "id": &alice_actor_id,
+        "preferredUsername": "alice",
+        "inbox": format!("{mock_origin}/users/alice/inbox"),
+        "outbox": format!("{mock_origin}/users/alice/outbox"),
+        "publicKey": {
+            "id": &alice_key_id,
+            "owner": &alice_actor_id,
+            "publicKeyPem": &alice_pub_key_pem,
+        }
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/users/alice"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(full_actor.to_string())
+                .insert_header("Content-Type", "application/activity+json"),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let client = Client::builder().user_agent(TEST_USER_AGENT).build()?;
+
+    helper
+        .create_user(
+            &pepper_version,
+            &pepper_key,
+            &username,
+            &TEST_PASSWORD,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await?;
+
+    let request = make_signed_request_with_key_id(
+        axum::http::Method::GET,
+        indielinks.join(&format!("/users/{username}/outbox"))?,
+        reqwest::Body::default(),
+        &alice_key_id,
+        alice.priv_key(),
+    )
+    .await?;
+
+    let rsp = client.execute(request).await?;
+    assert_eq!(
+        rsp.status(),
+        reqwest::StatusCode::OK,
+        "request signed with a key document keyId should succeed"
+    );
+
+    Ok(())
 }
 
 /// Reject a request whose signing actor document claims a different identity.
@@ -184,8 +405,8 @@ pub async fn request_forgery(
     let rsp = client.execute(request).await?;
     assert_eq!(
         rsp.status(),
-        reqwest::StatusCode::BAD_REQUEST,
-        "forged actor document should be rejected with 400 Bad Request"
+        reqwest::StatusCode::UNAUTHORIZED,
+        "forged actor document should be rejected with 401 Unauthorized"
     );
 
     Ok(())

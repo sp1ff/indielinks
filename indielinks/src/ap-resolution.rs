@@ -31,9 +31,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use either::Either;
+use futures::FutureExt;
 use http::{self, method::Method};
-use snafu::{Backtrace, OptionExt, ResultExt, Snafu};
-use tap::Pipe;
+use snafu::{Backtrace, IntoError, OptionExt, ResultExt, Snafu};
+use tap::{Pipe, Tap};
 use tracing::debug;
 use url::Url;
 use uuid::Uuid;
@@ -48,11 +49,12 @@ use indielinks_cache::{cache::Cache, network::ClientFactory};
 
 use crate::{
     ap_entities::{
-        ap_request, username_and_postid_from_url, username_from_url, Actor, Note, WebfingerResponse,
+        ap_request, username_and_postid_from_url, username_from_url, Actor, KeyIdResponse, Note,
+        PublicKey, WebfingerResponse,
     },
     cache::{GrpcClient, GrpcClientFactory},
     entities::User,
-    storage::{get_note, user_for_username, Backend as StorageBackend},
+    storage::{get_note, user_for_username, user_for_username1, Backend as StorageBackend},
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -79,6 +81,11 @@ where
         #[snafu(source(from(indielinks_shared::entities::Error, Box::new)))]
         source: Box<indielinks_shared::entities::Error>,
     },
+    #[snafu(display("mismatch between keyId {} and actor's keyId {}", key_id.as_str(), actor_key_id.as_str()))]
+    KeyNotMatching {
+        actor_key_id: Box<Url>,
+        key_id: Box<Url>,
+    },
     #[snafu(display("no 'self' Link from a webfinger"))]
     NoSelf { backtrace: Backtrace },
     #[snafu(display("the 'self' Link from a webfinger has no href"))]
@@ -87,6 +94,12 @@ where
     Note {
         postid: Uuid,
         source: crate::storage::Error,
+    },
+    #[snafu(display("failed to form a PublicKey for {username}"))]
+    PublicKey {
+        username: indielinks_shared::entities::Username,
+        #[snafu(source(from(crate::ap_entities::Error, Box::new)))]
+        source: Box<crate::ap_entities::Error>,
     },
     #[snafu(display("failed to format an URL"))]
     Url {
@@ -134,6 +147,7 @@ pub struct ApResolver<F: ClientFactory = GrpcClientFactory, C = crate::client_ty
     actors: Arc<Cache<F, Url, Actor>>,
     notes: Arc<Cache<F, Url, Note>>,
     handles: Arc<Cache<F, Account, Actor>>,
+    public_keys: Arc<Cache<F, Url, PublicKey>>,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +155,7 @@ pub struct Metrics {
     pub actor_count: u64,
     pub note_count: u64,
     pub handle_count: u64,
+    pub public_key_count: u64,
 }
 
 // A note on the API: I would of course prefer to return references to these various attributes;
@@ -170,6 +185,7 @@ where
         actors: Arc<Cache<F, Url, Actor>>,
         notes: Arc<Cache<F, Url, Note>>,
         handles: Arc<Cache<F, Account, Actor>>,
+        public_keys: Arc<Cache<F, Url, PublicKey>>,
     ) -> ApResolver<F, C> {
         ApResolver {
             origin,
@@ -178,6 +194,7 @@ where
             actors,
             notes,
             handles,
+            public_keys,
         }
     }
 
@@ -283,6 +300,7 @@ where
             actor_count: self.actors.count() as u64,
             note_count: self.notes.count() as u64,
             handle_count: self.handles.count() as u64,
+            public_key_count: self.public_keys.count() as u64,
         }
     }
     /// Given a handle in the form of @username@instance, retrieve the corresponding Actor
@@ -352,6 +370,33 @@ where
         }
         .pipe(Ok)
     }
+    /// Given an ActivityPub keyId, resolve it to a [PublicKey]
+    ///
+    /// Check the cache first (which may result in an intra-cluster call), and, failing that,
+    /// attempt to resolve it by fetching the URL in accordance with the W3C Community Group Final
+    /// Report "ActivityPub and HTTP Signatures" (which [see]).
+    ///
+    /// [see]: https://www.w3.org/community/reports/socialcg/CG-FINAL-apsig-20240607/#how-to-obtain-a-signature-s-public-key
+    // This (first) implementation is chatty in terms of logging; once I develop some confidence in
+    // it, I'll remove some log statments.
+    pub async fn keyid_to_public_key(
+        &self,
+        principal: Either<&User, &UserPrivateKey>,
+        keyid: &Url,
+    ) -> Result<PublicKey, F::CacheClient> {
+        // Check the cache, first. Nb that we will use the full keyId, exactly as it's been provided
+        // to us; i.e. if the keyId is "https://foo.com/bar#main-key", that will be the cache key,
+        // despite that fact that we'll actually `GET` https://foo.com/bar if it's not there.
+        if let Some(public_key) = self.public_keys.get(keyid).await.context(GrpcSnafu)? {
+            debug!("keyid cache hit: {} maps to {public_key:?}", keyid.as_str());
+            public_key
+        } else {
+            debug!("keyid cache miss: {} is not in cache", keyid.as_str());
+            self.fetch_public_key(principal, keyid).await?
+        }
+        .pipe(Ok)
+    }
+
     /// Refresh an Actor
     pub async fn refresh_actor(
         &self,
@@ -368,6 +413,21 @@ where
             .context(GrpcSnafu)?;
 
         Ok(actor)
+    }
+
+    /// Refresh a public key
+    pub async fn refresh_public_key(
+        &self,
+        principal: Either<&User, &UserPrivateKey>,
+        key_id: &Url,
+    ) -> Result<PublicKey, F::CacheClient> {
+        debug!("refreshing keyid {}", key_id.as_str());
+        let public_key = self.fetch_public_key(principal, key_id).await?;
+        self.public_keys
+            .insert(key_id.clone(), public_key.clone())
+            .await
+            .context(GrpcSnafu)?;
+        Ok(public_key)
     }
 
     // Core "fetch" logic: just get the requested `Actor` and return it; don't touch the underlying
@@ -410,6 +470,172 @@ where
             )
             .await
             .context(ApSnafu)
+        }
+    }
+
+    // Core "fetch" logic for public keys: just fetch the public key named by `keyid`-- don't touch
+    // our cache
+    //
+    // It seems regrettable to me that the logic for a non-trivial tast key key ID resolution is
+    // documented in the comments for a private method, but here we are. Perhaps I'll move this
+    // somewhere more prominent when I'm done, and leave a link here.
+    //
+    // # Overview
+    //
+    // The governing document seems to be
+    // <https://www.w3.org/community/reports/socialcg/CG-FINAL-apsig-20240607/#how-to-obtain-a-signature-s-public-key>
+    // which is described as a "W3C Community Group Final Report". In reality, of course, the
+    // governing spec is the observed behavior of ActivityPub instances with which you want to
+    // federate.
+    //
+    // # The Algorithm
+    //
+    // This is the algorithm contained in the above document, annotated with what I've found in the
+    // wild.
+    //
+    // 1. extract the signature's keyId parameter, which should be an URL (and, in practice, that's
+    // all I've seen)
+    //
+    // 2. we cache public keys by the keyId exactly as it's given in the request signature; so, e.g,
+    // if the keyId is http://foo.org/users/bar#main-key, we retain the fragment
+    //
+    // 3. if we're resolving a keyId, and it's not cached, we fetch it, discarding the fragment, if
+    // any (so, to continue the example in step 2, we would GET https://foo.org/users/bar)
+    //
+    // 4. we expect either an `Actor` or a `Key` to come back, and here's where things get
+    // interesting. GoToSocial instead returns a "stubbed" `Actor`-- a JSON-LD document that *looks*
+    // like an `Actor`, but contains far fewer fields than one would expect (since *all* fields are
+    // optional in ActivityPub, I can't accurately state that it's not an `Actor`, just that it
+    // would break most implementations in the field that expect an `Actor`. Ah: ActivityPub!)
+    //
+    // This behavior is documented here:
+    // <https://docs.gotosocial.org/en/latest/federation/http_signatures/>, where they admit "this
+    // may change in future as it is not compliant and causes issues. Tracked in this issue." The
+    // referenced issue is at <https://codeberg.org/superseriousbusiness/gotosocial/issues/1186>,
+    // where the consensus seems to be returning a Key, but at the time of this writing, it remains
+    // open.
+    //
+    // This implementation will handle any of those three entities coming back (that is, a
+    // full-blown `Actor`, a `Key`, and a GoToSocial-style "stubbed" `Actor`).
+    //
+    // 5. if we have a `Key`, the spec says to "use its controller or owner property as the new key
+    // id...". In the field, I've only ever seen "owner" (to date), so that's what I use here. This
+    // implementation resolves that to the (presumably full-blown) `Actor`
+    //
+    // 6. otherwise, fail-- this implementation will reject the request with a 412 Unprocessable Entity
+    //
+    // 7. we now have an `Actor` (full or stubbed); we want to resolve keyId *through the `Actor`*.
+    // Again quoting the spec: "It may be a compacted id, or an expanded object, or a list of ids or
+    // objects." I have only ever seen the full field, and I don't want to spend the effort
+    // supporting the other forms until I can actually *see* them to know the format (ActivtyPub
+    // specifications being, on the whole, useless for this).
+    //
+    // 8. finally, check that the key resolved in step 7 has an identifier identical to keyId
+    //
+    // # Implementation Notes
+    //
+    // This implementation is chatty in terms of logging; as I gain confidence, I'll dial that down.
+    //
+    // I *think* this was the commit in which Pleroma addressed this (?):
+    // <https://git.pleroma.social/pleroma/pleroma/commit/f8afba95b20670b5d6e93896ccd27bb3fca003a2>
+    //
+    // Other implementations:
+    //
+    // - Javascript: https://www.npmjs.com/package/fedi-get-key
+    // - Javascript: https://jsr.io/@fedify/fedify/doc/sig
+    // - Rust: https://docs.rs/solid-pod-rs-activitypub/0.4.0-alpha.2/solid_pod_rs_activitypub/
+    async fn fetch_public_key(
+        &self,
+        principal: Either<&User, &UserPrivateKey>,
+        keyid: &Url,
+    ) -> Result<PublicKey, F::CacheClient> {
+        debug!("resolving keyId {}", keyid.as_str());
+
+        // First, short-circuit requests for local public keys:
+        if self.origin.matches_url(keyid) {
+            debug!("this user is on this instance; retrieve the public key locally");
+
+            username_from_url(&self.origin, keyid)
+                .context(UsernameSnafu { url: keyid.clone() })?
+                .pipe(|name| {
+                    user_for_username1(self.storage.as_ref(), name.clone())
+                        // pass the `Username` along to be able to form the `Error` variant, below
+                        .map(|result| result.map_err(|err| (name, err)))
+                })
+                .await
+                .map_err(|(username, err)| UserSnafu { username }.into_error(err))?
+                .pipe(|user| {
+                    PublicKey::new(&user, &self.origin).context(PublicKeySnafu {
+                        username: user.username(),
+                    })
+                })
+        } else {
+            let url = keyid.clone().tap_mut(|u| u.set_fragment(None));
+            debug!("GETting {}", url.as_str());
+            // This is the interesting case, because we don't know a priori what will come back.
+            // We can, at the time of this writing, handle the following:
+            //
+            // 1. an `Actor` instance: this is the usual case
+            // 2. a `Key` instance, which some apps serve at a dedicated,
+            // non-signature-validated endpoint
+            // 3. a "stubbed" `Actor`, which is what GoToSocial does
+            let actor = match ap_request(
+                &mut self.client.clone(),
+                &self.origin,
+                principal,
+                &url,
+                Method::GET,
+                None,
+                &(),
+            )
+            .await
+            .context(ApSnafu)?
+            {
+                KeyIdResponse::Actor(actor) => {
+                    debug!("retrieved an Actor");
+                    *actor
+                }
+                KeyIdResponse::Key(public_key) => {
+                    // From the spec: "use its controller or owner property as the new key id,
+                    // jump back to [fetching the actor], and repeat"
+                    debug!("retrieved a Key; fetching the owner");
+                    self.get_actor(principal, public_key.owner()).await?
+                }
+                KeyIdResponse::Stub(stub) => {
+                    // "[federating servers] should use the owner field of the public key to
+                    // further dereference the full version of the Actor, using a signed GET
+                    // request."-- GoToSocial docs
+                    debug!("retrieved a GoToSocial-style stubbed actor");
+                    self.get_actor(principal, stub.public_key.owner()).await?
+                }
+            };
+
+            // Guard against request forgery: an attacker (call him "mallory") could craft a
+            // request, signed with his private key, with a key ID naming a document in his control.
+            // That document could be a legit Actor, but naming SOMEONE ELSE (call her "alice").
+            // Let's check that the returned Actor ID matches that in the key ID:
+
+            // Now: per the spec: "It may be a compacted id, or an expanded object, or a list of
+            // ids or objects. If it's a list, find the one whose id matches the original keyId.
+            // If it's an id, fetch it from your local cache, or if necessary over the network."
+            // At the time of this writing, we only handle the "expanded object" form of a
+            // single public key. I'm open to supporting the other formats, but I have yet to
+            // see them in the wild, and I don't want to spend time coding them up until I see
+            // what form they actually take (ah-- ActivityPub!)
+
+            // And "Check that this key object's id matches the original keyId from step 1,
+            // including fragments (if any) and converted to absolute URIs. If they don't match,
+            // return a key not matching error."
+
+            if actor.public_key().id() != keyid {
+                return Err(KeyNotMatchingSnafu {
+                    actor_key_id: actor.public_key().id().clone(),
+                    key_id: keyid.clone(),
+                }
+                .build());
+            }
+
+            Ok(actor.public_key().clone())
         }
     }
 }
@@ -742,7 +968,8 @@ mod test {
             .unwrap();
         let actors = Arc::new(Cache::new(0, cache_node.clone()));
         let notes = Arc::new(Cache::new(1, cache_node.clone()));
-        let handles = Arc::new(Cache::new(2, cache_node));
+        let handles = Arc::new(Cache::new(2, cache_node.clone()));
+        let public_keys = Arc::new(Cache::new(3, cache_node));
         let origin: Origin = (
             Protocol::Http,
             Host::RegName(RegName::new("localhost").unwrap()),
@@ -756,6 +983,7 @@ mod test {
             actors,
             notes,
             handles,
+            public_keys,
         )
     }
 

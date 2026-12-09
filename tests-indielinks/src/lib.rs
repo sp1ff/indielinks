@@ -236,17 +236,16 @@ pub fn sign_request(
     Ok((request, http_signature))
 }
 
-/// Take an HTTP verb/method, URL and a reqwest [Body]. Return a signed reqwest Request. The signature
-/// uses a key ID of "http://localhost:{}/users/test-user".
+/// Take an HTTP verb/method, URL and a reqwest [Body]. Return a signed reqwest Request using the
+/// given key ID.
 ///
 /// [Body]: reqwest::Body
-pub async fn make_signed_request(
+pub async fn make_signed_request_with_key_id(
     method: http::Method,
     url: Url,
     body: reqwest::Body,
-    origin: &Origin,
+    key_id: &str,
     priv_key: &PrivateKey,
-    username: &Username,
 ) -> Result<reqwest::Request, Failed> {
     let req = http::Request::builder()
         .method(method)
@@ -260,10 +259,32 @@ pub async fn make_signed_request(
         .header(reqwest::header::HOST, "localhost")
         .body(body)?;
     let req = ensure_sha_256(req)?;
-    let (mut req, sig) = sign_request(req, &format!("{origin}/users/{username}"), priv_key)?;
+    let (mut req, sig) = sign_request(req, key_id, priv_key)?;
     req.headers_mut().append(
         "Signature",
         http::HeaderValue::from_str(&sig.to_string()[10..])?,
     );
     Ok(req.try_into()?)
+}
+
+/// Take an HTTP verb/method, URL and a reqwest [Body]. Return a signed reqwest Request. The signature
+/// uses a key ID of "{origin}/users/{username}#main-key".
+///
+/// [Body]: reqwest::Body
+pub async fn make_signed_request(
+    method: http::Method,
+    url: Url,
+    body: reqwest::Body,
+    origin: &Origin,
+    priv_key: &PrivateKey,
+    username: &Username,
+) -> Result<reqwest::Request, Failed> {
+    make_signed_request_with_key_id(
+        method,
+        url,
+        body,
+        &format!("{origin}/users/{username}#main-key"),
+        priv_key,
+    )
+    .await
 }

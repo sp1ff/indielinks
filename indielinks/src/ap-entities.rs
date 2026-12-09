@@ -121,7 +121,7 @@
 //! compliant as possible, while still maintaining the possibility of "fine-tuning" serde so as to
 //! maintain compatibility with as many other apps as possible.
 
-use std::{collections::HashMap, fmt::Display};
+use std::{collections::HashMap, fmt::Display, result::Result as StdResult};
 
 use axum::Json;
 use bytes::Bytes;
@@ -711,7 +711,7 @@ impl Endpoints {
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PublicKey {
+pub struct PublicKey {
     id: Url,
     owner: Url,
     public_key_pem: String,
@@ -748,6 +748,20 @@ impl PublicKey {
             owner: Url::parse(&format!("{origin}/actor")).context(UrlParseSnafu)?,
             public_key_pem: public_key_pem.as_ref().to_owned(),
         })
+    }
+    pub fn id(&self) -> &Url {
+        &self.id
+    }
+    pub fn owner(&self) -> &Url {
+        &self.owner
+    }
+}
+
+impl TryFrom<PublicKey> for PickyPublicKey {
+    type Error = Error;
+
+    fn try_from(value: PublicKey) -> StdResult<Self, Self::Error> {
+        PickyPublicKey::from_pem_str(&value.public_key_pem).context(PickyPemSnafu)
     }
 }
 
@@ -822,8 +836,11 @@ impl Actor {
     pub fn preferred_username(&self) -> &str {
         self.preferred_username.as_str()
     }
-    pub fn public_key(&self) -> Result<PickyPublicKey> {
+    pub fn picky_public_key(&self) -> Result<PickyPublicKey> {
         PickyPublicKey::from_pem_str(&self.public_key.public_key_pem).context(PickyPemSnafu)
+    }
+    pub fn public_key(&self) -> &PublicKey {
+        &self.public_key
     }
     pub fn shared_inbox(&self) -> Option<&Url> {
         // There must be a nicer way to do this
@@ -835,6 +852,26 @@ impl Actor {
 }
 
 impl ToJld for Actor {
+    fn get_type(&self) -> Type {
+        Type::Actor
+    }
+}
+
+/// GoToSocial, in response to the URLs it serves as key identifiers, returns a "partial stub of the
+/// actor" (see [here]). Furthermore, they say: "his may change in future as it is not compliant and
+/// causes issues".
+///
+/// [here]: https://docs.gotosocial.org/en/latest/federation/http_signatures/
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StubbedActor {
+    pub id: Url,
+    // Required for Mastodon compatibility
+    pub preferred_username: String,
+    pub public_key: PublicKey,
+}
+
+impl ToJld for StubbedActor {
     fn get_type(&self) -> Type {
         Type::Actor
     }
@@ -898,6 +935,17 @@ impl From<Url> for ObjectField {
     fn from(value: Url) -> Self {
         ObjectField::Iri(value)
     }
+}
+
+/// The things to which a keyId might resolve
+// Ah, ActivityPub! When issuing a `GET` to a URL provided as a keyId in a signature, we
+// may get a few things back:
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(untagged)]
+pub enum KeyIdResponse {
+    Actor(Box<Actor>),
+    Key(PublicKey),
+    Stub(Box<StubbedActor>),
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
