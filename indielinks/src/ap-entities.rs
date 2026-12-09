@@ -772,7 +772,7 @@ pub struct Actor {
     // Required for Mastodon compatibility
     preferred_username: String,
     inbox: Url,
-    outbox: Url,
+    outbox: Option<Url>,
     following: Option<Url>,
     followers: Option<Url>,
     endpoints: Option<Endpoints>,
@@ -786,7 +786,7 @@ impl Actor {
             id: make_user_id(user.username(), origin)?,
             preferred_username: user.username().to_string(),
             inbox: make_user_inbox(user.username(), origin)?,
-            outbox: make_user_outbox(user.username(), origin)?,
+            outbox: Some(make_user_outbox(user.username(), origin)?),
             following: Some(make_user_following(user.username(), origin)?),
             followers: Some(make_user_followers(user.username(), origin)?),
             endpoints: Some(Endpoints::new(origin)?),
@@ -817,7 +817,7 @@ impl Actor {
             id: make_user_id(username, origin)?,
             preferred_username: username.to_string(),
             inbox: make_user_inbox(username, origin)?,
-            outbox: make_user_outbox(username, origin)?,
+            outbox: Some(make_user_outbox(username, origin)?),
             following: Some(make_user_following(username, origin)?),
             followers: Some(make_user_followers(username, origin)?),
             endpoints: Some(Endpoints::new(origin)?),
@@ -830,8 +830,8 @@ impl Actor {
     pub fn inbox(&self) -> &Url {
         &self.inbox
     }
-    pub fn outbox(&self) -> &Url {
-        &self.outbox
+    pub fn outbox(&self) -> Option<&Url> {
+        self.outbox.as_ref()
     }
     pub fn preferred_username(&self) -> &str {
         self.preferred_username.as_str()
@@ -854,6 +854,65 @@ impl Actor {
 impl ToJld for Actor {
     fn get_type(&self) -> Type {
         Type::Actor
+    }
+}
+
+#[cfg(test)]
+mod actor_tests {
+    use super::*;
+
+    #[test]
+    fn friendica_instance_actor() {
+        let result = serde_json::from_str::<Actor>(
+            r#"{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1",
+    {
+      "vcard": "http://www.w3.org/2006/vcard/ns#",
+      "dfrn": "http://purl.org/macgirvin/dfrn/1.0/",
+      "diaspora": "https://diasporafoundation.org/ns/",
+      "litepub": "http://litepub.social/ns#",
+      "toot": "http://joinmastodon.org/ns#",
+      "schema": "http://schema.org#",
+      "manuallyApprovesFollowers": "as:manuallyApprovesFollowers",
+      "sensitive": "as:sensitive",
+      "Hashtag": "as:Hashtag",
+      "directMessage": "litepub:directMessage",
+      "discoverable": "toot:discoverable",
+      "PropertyValue": "schema:PropertyValue",
+      "value": "schema:value"
+    }
+  ],
+  "id": "https://fr.readthefinemanual.net/friendica",
+  "diaspora:guid": "c50d8dee-3762-1c2d-f60c-599076775130",
+  "type": "Application",
+  "inbox": "https://fr.readthefinemanual.net/friendica/inbox",
+  "preferredUsername": "friendica",
+  "name": "System Account",
+  "url": "https://fr.readthefinemanual.net/friendica",
+  "manuallyApprovesFollowers": false,
+  "discoverable": false,
+  "publicKey": {
+    "id": "https://fr.readthefinemanual.net/friendica#main-key",
+    "owner": "https://fr.readthefinemanual.net/friendica",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAt7iDl6hMjDwrPmdWFyk8\nCF92nHoS+Jf13buw+wNsHIDH57Uv1nOfrtoK0ZGsEIGw/baQ67k5BgOLc17bBWV+\n+5XaNsIFU8d0vFpYeDB+Kc0SoI6d3IaKk5uunRZbo7jgfbULX8QBdv1BwGuCo6Ne\ncAh/COKqDzm+nl6uPp6Qr5cr60PDpZTSeBK6I4oMu9v519/ImSDo9zRLbvtBaR1M\nWq8F9/sFVmbBBuXogwWaO5SsJlWIOuaEkee3sKZb2nn8+5mspWdajkXCfo5UcO/s\n48+LmSKktNCjQcJfraQFYSqRCeG7UMOI3ZwHvE31BXBp+locAvmscXOwuwjWlDp1\nZpvTH5/IGY+eAKdomXj8xD0nNuKsJ5ncZfdaEeIsgHhZhebIT/cqdTbHq528LtfJ\nZe8mJGk/tDd0zvDuhmUItMwQuJ3H5oh6Kb+DmgEsBc7nzxvSw+qCw91JAG3Eqp2c\ned2Hn9AgLHOClmVeqqU1PoMj+QN+FMA5RbBBxTzIL+5ITHho5mbieaXvMbCWm7NU\nboGN/YvKfnkt6LLiOkL7kkgI/vnunXqPtEt3H1AGO82HKw0lFOt7iRgYZCPNAELl\n6LSfEaEbTu8uZ0U7BX12wH96FXYjv4hQxO52nyzGrXAzJG60w+0BonUcaP0IfN2/\ndXUbArXMpL84HlcggQDU+RUCAwEAAQ==\n-----END PUBLIC KEY-----\n"
+  },
+  "endpoints": {
+    "sharedInbox": "https://fr.readthefinemanual.net/inbox"
+  },
+  "icon": {
+    "type": "Image",
+    "url": "https://fr.readthefinemanual.net/photo/profile/friendica.jpeg"
+  },
+  "generator": {
+    "type": "Service",
+    "name": "Friendica 'Siberian Iris' 2022.02-1449",
+    "url": "https://fr.readthefinemanual.net"
+  }
+}"#,
+        );
+        assert!(result.is_ok());
     }
 }
 

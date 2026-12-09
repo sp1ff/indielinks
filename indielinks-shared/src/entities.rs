@@ -713,6 +713,12 @@ impl From<StorUrl> for Url {
     }
 }
 
+impl From<&StorUrl> for Url {
+    fn from(value: &StorUrl) -> Self {
+        value.0.clone()
+    }
+}
+
 impl From<Url> for StorUrl {
     fn from(value: Url) -> Self {
         Self(value)

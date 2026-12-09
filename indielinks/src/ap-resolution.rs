@@ -230,9 +230,9 @@ where
         &self,
         principal: Either<&User, &UserPrivateKey>,
         url: &Url,
-    ) -> Result<Url, F::CacheClient> {
+    ) -> Result<Option<Url>, F::CacheClient> {
         let actor = self.get_actor(principal, url).await?;
-        Ok(actor.outbox().clone())
+        Ok(actor.outbox().cloned())
     }
     /// Given an AP "actor ID", retrieve the location of their shared inbox
     pub async fn actor_id_to_shared_inbox(
@@ -1024,7 +1024,9 @@ mod test {
             .expect("Failed to retrieve outbox with no network call");
         assert_eq!(
             outbox,
-            known_good!(Url::parse("https://indieweb.social/users/sp1ff/outbox")),
+            Some(known_good!(Url::parse(
+                "https://indieweb.social/users/sp1ff/outbox"
+            ))),
         );
         let shared_inbox = resolver
             .actor_id_to_shared_inbox(Right(&private_key), &actor)
