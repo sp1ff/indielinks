@@ -76,7 +76,7 @@ use lru::LruCache;
 use nonempty_collections::NEVec;
 use nonzero::nonzero;
 use serde::{ser::SerializeStruct, Deserialize, Serialize};
-use snafu::{Backtrace, ResultExt, Snafu};
+use snafu::{Backtrace, OptionExt, ResultExt, Snafu};
 use tap::Pipe;
 use tracing::debug;
 use tracing_log_error::log_error;
@@ -102,6 +102,11 @@ use crate::{
 #[derive(Debug, Snafu)]
 #[non_exhaustive]
 pub enum Error {
+    #[snafu(display("{} doesn't advertise an outbox, so we can't read his posts", follow.as_str()))]
+    ActorOutbox {
+        follow: Box<Url>,
+        backtrace: Backtrace,
+    },
     #[snafu(display("failure while resolving an ActivityPub entity"))]
     ApResolution {
         #[snafu(source(from(crate::ap_resolution::Error, Box::new)))]
@@ -330,7 +335,12 @@ impl Outbox {
         let outbox = ap_resolver
             .actor_id_to_outbox(Left(&user), follow.as_ref())
             .await
-            .context(ApResolutionSnafu)?;
+            .context(ApResolutionSnafu)?
+            // I hate this... ActivityPub's loose specifications are bleeding into my
+            // code. Two "actor" types: Actor versus FollowableActor?
+            .context(ActorOutboxSnafu {
+                follow: Box::new(follow.into()),
+            })?;
 
         let outbox: crate::ap_entities::Outbox = ap_request(
             &mut client,
