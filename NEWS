@@ -2,8 +2,13 @@ indielinks NEWS -- history of user-visible changes       -*- outline -*-
 
 * UNRELEASED
 
+** Bugfixes
+
+*** Add links to RSS feeds
 ** Operational changes
 
+*** Dial-down ERROR logging in certain situations
+*** Harden keyId resolution
 *** Deployment will require a cold restart
 
 Due to an openraft upgrade

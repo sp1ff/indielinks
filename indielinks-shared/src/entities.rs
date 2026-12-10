@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License along with indielinks.  If not,
 // see <http://www.gnu.org/licenses/>.
 
-use atom_syndication::{Category, Entry, Text, TextType};
+use atom_syndication::{Category, Entry, Link, Text, TextType};
 use chrono::{DateTime, NaiveDate, Utc};
 use email_address::EmailAddress;
 use lazy_static::lazy_static;
@@ -1151,7 +1151,7 @@ impl From<Post> for Entry {
                 lang: None,
                 r#type: TextType::Text,
             },
-            id: post.url.into(),
+            id: post.url.clone().into(),
             updated: post.posted.into(),
             categories: post
                 .tags
@@ -1162,6 +1162,10 @@ impl From<Post> for Entry {
                     label: None,
                 })
                 .collect(),
+            links: vec![Link {
+                href: post.url.into(),
+                ..Default::default()
+            }],
             summary: post.notes.map(|s| Text {
                 value: s.into(),
                 base: None,
