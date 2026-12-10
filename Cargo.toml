@@ -7,7 +7,7 @@ resolver = "2"
 version = "0.0.14"
 
 [workspace.dependencies]
-approx = "0.5.1"
+approx = "0.7.0"
 async-trait = "0.1.89"
 atom_syndication = "0.12.7"
 aws-config = "1.8.17"
